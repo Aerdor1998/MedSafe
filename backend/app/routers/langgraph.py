@@ -16,9 +16,11 @@ SKILLS: @fastapi-templates, @api-design-principles, @ultrathink
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from types import SimpleNamespace
+from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -31,8 +33,9 @@ from ..langgraph_agents import get_settings
 from ..langgraph_agents.graph import finalize_report
 from ..langgraph_agents.hitl_agent import create_hitl_agent
 from ..middleware.rate_limit import limiter
-from ..services.analysis_orchestrator import get_orchestrator
+from ..services.analysis_orchestrator import _json_serialize_state, get_orchestrator
 from ..services.response_formatter import compute_accuracy
+from ..utils.audit_logger import AuditEventType, AuditSeverity, audit_logger
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +50,9 @@ def serialize_risk_level(value: Any) -> str:
     ('critical'|'high'|'medium'|'low') ou 'unknown' — nunca
     representações cruas como 'RiskLevel.LOW'.
     """
-    from ..langgraph_agents.state import RiskLevel
+    from ..langgraph_agents.state import normalize_risk_level
 
-    if isinstance(value, RiskLevel):
-        return value.value
-    if isinstance(value, str):
-        try:
-            return RiskLevel(value).value
-        except ValueError:
-            return "unknown"
-    return "unknown"
+    return normalize_risk_level(value)
 
 
 def _calibrated_accuracy(result: Dict[str, Any], job: Any) -> tuple:
@@ -376,13 +372,37 @@ class AnalyzeResponse(BaseModel):
     created_at: Optional[datetime] = None
 
 
+class HITLModifications(BaseModel):
+    """Ajustes que o revisor pode aplicar ao laudo.
+
+    Tipado e fechado: antes era ``Dict[str, Any]`` — um ``dosage_adjustments``
+    com tipo errado era persistido e deixava ``/status`` daquela sessão
+    respondendo 500 para sempre.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    risk_level: Optional[Literal["critical", "high", "medium", "low"]] = None
+    dosage_adjustments: Optional[List[Dict[str, Any]]] = Field(
+        None, max_length=MAX_LIST_ITEMS
+    )
+    additional_warnings: Optional[str] = Field(None, max_length=MAX_NOTES_LENGTH)
+
+
 class HITLApprovalRequest(BaseModel):
     """Request model for physician approval/rejection"""
 
-    session_id: str = Field(..., description="Session ID to approve")
+    session_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_SESSION_ID_LENGTH,
+        description="Session ID to approve",
+    )
     approved: bool = Field(..., description="True for approve, False for reject")
-    physician_notes: Optional[str] = Field(None, description="Physician notes/comments")
-    modifications: Optional[Dict[str, Any]] = Field(
+    physician_notes: Optional[str] = Field(
+        None, max_length=MAX_NOTES_LENGTH, description="Physician notes/comments"
+    )
+    modifications: Optional[HITLModifications] = Field(
         None, description="Any modifications to apply"
     )
 
@@ -630,99 +650,133 @@ async def approve_analysis(
         logger.info(f"HITL decision from {current_user} for session: {data.session_id}")
         logger.info(f"   Decision: {'APPROVED' if data.approved else 'REJECTED'}")
 
-        orchestrator = get_orchestrator()
-        job = await orchestrator.get_job_by_session(data.session_id)
-        if not job:
-            raise HTTPException(
-                status_code=404, detail=f"Session {data.session_id} not found"
-            )
-
-        state_values = job.state or {}
-        if (
-            str(job.status) != "awaiting_review"
-            and state_values.get("status") != "awaiting_human_review"
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Session {data.session_id} is not awaiting human review",
-            )
-
-        # Prepare human feedback
-        human_feedback = {
-            "approved": data.approved,
-            "notes": data.physician_notes or "",
-            "modifications": data.modifications or {},
-            "timestamp": datetime.now().isoformat(),
-            "reviewer_id": current_user,
-        }
-
-        # Update state with human feedback
-        updated_state = {
-            **state_values,
-            "human_feedback": human_feedback,
-        }
-
-        # Apply HITL feedback + finalize directly on the SAVED state.
-        # The graph has no checkpointer (state lives in AnalysisJob), so
-        # re-invoking it with the full state would re-run the entire
-        # pipeline from START, recomputing results non-deterministically
-        # and losing report_id / evidence_links from the original run.
-        hitl_agent = create_hitl_agent()
-        hitl_updates = hitl_agent.process(updated_state)
-        result: Dict[str, Any] = dict(
-            finalize_report({**updated_state, **hitl_updates})
+        final_status = "completed" if data.approved else "rejected"
+        modifications = (
+            data.modifications.model_dump(exclude_none=True)
+            if data.modifications
+            else {}
         )
-        result["status"] = "completed" if data.approved else "rejected"
 
-        # Update Report in database if exists
-        triage_id = result.get("triage_id")
-        if triage_id:
-            with get_db_context() as db:
+        # Decisão ATÔMICA: uma única transação com lock de linha no job.
+        # Antes o status era lido sem lock e gravado em outra transação — duas
+        # decisões concorrentes (aprovar × rejeitar) passavam ambas, gerando
+        # duas revisões e "última gravação vence". A revisão também só era
+        # registrada quando havia triagem (save_to_db=true).
+        with get_db_context() as db:
+            job = (
+                db.query(AnalysisJob)
+                .filter(AnalysisJob.session_id == data.session_id)
+                .with_for_update()
+                .first()
+            )
+            if not job:
+                raise HTTPException(
+                    status_code=404, detail=f"Session {data.session_id} not found"
+                )
+            if str(job.status) != "awaiting_review":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Session {data.session_id} is not awaiting human review",
+                )
+
+            state_values = dict(job.state or {})
+            job_id = str(job.id)
+            job_snapshot = SimpleNamespace(payload=dict(job.payload or {}))
+
+            # Prepare human feedback
+            human_feedback = {
+                "approved": data.approved,
+                "notes": data.physician_notes or "",
+                "modifications": modifications,
+                "timestamp": datetime.now().isoformat(),
+                "reviewer_id": current_user,
+            }
+            updated_state = {**state_values, "human_feedback": human_feedback}
+
+            # Apply HITL feedback + finalize directly on the SAVED state.
+            # The graph has no checkpointer (state lives in AnalysisJob), so
+            # re-invoking it with the full state would re-run the entire
+            # pipeline from START, recomputing results non-deterministically
+            # and losing report_id / evidence_links from the original run.
+            hitl_agent = create_hitl_agent()
+            hitl_updates = hitl_agent.process(updated_state)
+            if hitl_updates.get("status") == "error":
+                # Não finaliza um laudo se o feedback não pôde ser aplicado.
+                raise RuntimeError("HITL feedback could not be applied")
+            result: Dict[str, Any] = dict(
+                finalize_report({**updated_state, **hitl_updates})
+            )
+            result["status"] = final_status
+            result["requires_human_review"] = False
+
+            triage_id = result.get("triage_id") or (
+                str(job.triage_id) if job.triage_id else None
+            )
+            if triage_id:
                 db_triage = db.query(Triage).filter(Triage.id == triage_id).first()
                 if db_triage:
-                    db_triage.status = "completed" if data.approved else "rejected"
+                    db_triage.status = final_status
 
-                    # Update or create report
-                    report = (
-                        db.query(Report).filter(Report.triage_id == triage_id).first()
-                    )
-                    if report:
-                        report.is_final = True
-                        report.confidence_score = result.get("confidence_score", 0.0)
-                        report.status = "final" if data.approved else "rejected"
-                        # Defensive: never lose report_id in the response
-                        if not result.get("report_id"):
-                            result["report_id"] = str(report.id)
+                report = (
+                    db.query(Report)
+                    .filter(Report.triage_id == triage_id)
+                    .order_by(Report.created_at.desc())
+                    .first()
+                )
+                if report:
+                    report.is_final = True
+                    report.confidence_score = result.get("confidence_score", 0.0)
+                    report.status = "final" if data.approved else "rejected"
+                    if modifications.get("risk_level"):
+                        report.risk_level = modifications["risk_level"]
+                    # Defensive: never lose report_id in the response
+                    if not result.get("report_id"):
+                        result["report_id"] = str(report.id)
 
-                    # Persist HITL decision (audit)
-                    review = HITLReview(
-                        session_id=data.session_id,
-                        job_id=job.id,
-                        triage_id=triage_id,
-                        reviewer_id=current_user,
-                        approved=bool(data.approved),
-                        physician_notes=data.physician_notes,
-                        modifications=data.modifications or {},
-                    )
-                    db.add(review)
-                    db.commit()
+            # Registro da decisão: SEMPRE, com ou sem triagem persistida.
+            db.add(
+                HITLReview(
+                    session_id=data.session_id,
+                    job_id=job.id,
+                    triage_id=triage_id,
+                    reviewer_id=current_user,
+                    approved=bool(data.approved),
+                    physician_notes=data.physician_notes,
+                    modifications=modifications,
+                )
+            )
 
-        # Persist job state and mark terminal state
-        await orchestrator.update_job(
-            job_id=str(job.id),
-            status="completed" if data.approved else "rejected",
-            state=result,
-            finished_at=datetime.now(timezone.utc),
+            job.status = final_status
+            job.state = _json_serialize_state(result)
+            job.finished_at = datetime.now(timezone.utc)
+            db.commit()
+
+        await audit_logger.log(
+            (
+                AuditEventType.HITL_APPROVE
+                if data.approved
+                else AuditEventType.HITL_REJECT
+            ),
+            f"hitl_{'approved' if data.approved else 'rejected'}",
+            severity=AuditSeverity.INFO if data.approved else AuditSeverity.WARNING,
+            user_id=current_user,
+            resource_type="analysis",
+            resource_id=data.session_id,
+            details={
+                "triage_id": triage_id,
+                "modified_fields": sorted(modifications),
+                "notes_provided": bool(data.physician_notes),
+            },
         )
 
         # Build response
-        raw_confidence, accuracy_score = _calibrated_accuracy(result, job)
+        raw_confidence, accuracy_score = _calibrated_accuracy(result, job_snapshot)
         response = AnalyzeResponse(
             session_id=data.session_id,
-            job_id=str(job.id),
+            job_id=job_id,
             triage_id=triage_id,
             report_id=result.get("report_id"),
-            status="completed" if data.approved else "rejected",
+            status=final_status,
             risk_level=serialize_risk_level(result.get("risk_level")),
             confidence_score=raw_confidence,
             accuracy_score=accuracy_score,  # Calibrated metric for UI
@@ -751,9 +805,9 @@ async def approve_analysis(
 @limiter.limit("30/minute")
 async def list_triages(
     request: Request,
-    page: int = 1,
-    per_page: int = 20,
-    status: Optional[str] = None,
+    page: int = Query(1, ge=1, le=100_000),
+    per_page: int = Query(20, ge=1, le=100),
+    status: Optional[str] = Query(None, max_length=32),
     current_user: str = Depends(get_current_user),
 ) -> TriageListResponse:
     """
@@ -765,7 +819,10 @@ async def list_triages(
     """
     try:
         with get_db_context() as db:
-            query = db.query(Triage).filter(Triage.user_id == current_user)
+            # Registros com soft delete (retenção LGPD) não são mais servidos.
+            query = db.query(Triage).filter(
+                Triage.user_id == current_user, Triage.is_deleted.isnot(True)
+            )
 
             if status:
                 query = query.filter(Triage.status == status)
@@ -790,7 +847,7 @@ async def list_triages(
                     "age": t.age,
                     "weight": t.weight,
                     "meds_in_use": t.meds_in_use,
-                    "created_at": t.created_at.isoformat(),
+                    "created_at": t.created_at.isoformat() if t.created_at else None,
                 }
                 for t in triages
             ]
@@ -810,7 +867,7 @@ async def list_triages(
 @router.get("/triages/{triage_id}/report")
 @limiter.limit("30/minute")
 async def get_triage_report(
-    request: Request, triage_id: str, current_user: str = Depends(get_current_user)
+    request: Request, triage_id: UUID, current_user: str = Depends(get_current_user)
 ):
     """
     Get report for a specific triage
@@ -819,7 +876,11 @@ async def get_triage_report(
     """
     try:
         with get_db_context() as db:
-            triage = db.query(Triage).filter(Triage.id == triage_id).first()
+            triage = (
+                db.query(Triage)
+                .filter(Triage.id == triage_id, Triage.is_deleted.isnot(True))
+                .first()
+            )
 
             if not triage:
                 raise HTTPException(status_code=404, detail="Triage not found")
@@ -827,14 +888,19 @@ async def get_triage_report(
             if triage.user_id != current_user:
                 raise HTTPException(status_code=403, detail="Access denied")
 
-            report = db.query(Report).filter(Report.triage_id == triage_id).first()
+            report = (
+                db.query(Report)
+                .filter(Report.triage_id == triage_id, Report.is_deleted.isnot(True))
+                .order_by(Report.created_at.desc())
+                .first()
+            )
 
             if not report:
                 raise HTTPException(status_code=404, detail="Report not found")
 
             return {
                 "triage_id": str(report.triage_id),
-                "risk_level": report.risk_level,
+                "risk_level": serialize_risk_level(report.risk_level),
                 "contraindications": report.contraindications,
                 "interactions": report.interactions,
                 "dosage_adjustments": report.dosage_adjustments,

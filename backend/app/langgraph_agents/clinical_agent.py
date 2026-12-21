@@ -452,8 +452,9 @@ Seja minucioso, preciso e baseado em evidências.
             bool: True if patient is considered high-risk
         """
         # Age-based risk
-        age = patient_data.get("age", 0)
-        if age >= 75 or age <= 2:
+        # Idade ausente (None) não é idade zero: só classifica com valor real.
+        age = patient_data.get("age")
+        if isinstance(age, (int, float)) and (age >= 75 or age <= 2):
             return True
 
         # Pregnancy

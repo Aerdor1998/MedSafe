@@ -40,6 +40,23 @@ class SafetyClassification(str, Enum):
     BLOCKED = "blocked"
 
 
+def normalize_risk_level(value: Any) -> str:
+    """Vocabulário único de risco para API e banco.
+
+    Retorna ``critical|high|medium|low`` ou ``unknown``. Nunca a representação
+    crua do enum: ``str(RiskLevel.HIGH)`` é ``"RiskLevel.HIGH"``, que já foi
+    gravada em ``reports.risk_level`` por engano (corrigido na migração 009).
+    """
+    if isinstance(value, RiskLevel):
+        return value.value
+    if isinstance(value, str):
+        try:
+            return RiskLevel(value).value
+        except ValueError:
+            return "unknown"
+    return "unknown"
+
+
 def add_messages(existing: List[Dict], new: List[Dict]) -> List[Dict]:
     """
     Reducer function for messages - maintains conversation history

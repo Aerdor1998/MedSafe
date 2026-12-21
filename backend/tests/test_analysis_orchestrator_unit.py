@@ -22,6 +22,13 @@ def _required_env(monkeypatch):
     )
 
 
+class _Col:
+    """Stand-in de coluna SQLAlchemy para expressões como Report.created_at.desc()."""
+
+    def desc(self):
+        return self
+
+
 @dataclass
 class _ModelBase:
     id: Optional[str] = None
@@ -55,6 +62,7 @@ class _Report(_ModelBase):
     model_used: str = ""
     confidence_score: float = 0.0
     is_final: bool = True
+    created_at: Any = _Col()
 
 
 @dataclass
@@ -77,6 +85,9 @@ class _Query:
         self._model_type = model_type
 
     def filter(self, *args, **kwargs):  # noqa: ARG002
+        return self
+
+    def order_by(self, *args, **kwargs):  # noqa: ARG002
         return self
 
     def first(self):
@@ -299,3 +310,16 @@ async def test_create_and_update_job_and_save_report_updates_triage_status(
     assert triage.status == "awaiting_review"
     report = next(x for x in fake_db.items if isinstance(x, _Report))
     assert report.is_final is False
+    assert report.risk_level == "high"
+
+    # Job reexecutado para a mesma triagem: atualiza o laudo não finalizado em
+    # vez de criar um segundo (antes: dois laudos e leitura não determinística).
+    from backend.app.langgraph_agents.state import RiskLevel
+
+    same_id = await orch.save_report(
+        triage_id, {"risk_level": RiskLevel.CRITICAL, "requires_human_review": True}
+    )
+    assert same_id == report_id
+    assert len([x for x in fake_db.items if isinstance(x, _Report)]) == 1
+    # Enum é gravado pelo valor ("critical"), nunca como "RiskLevel.CRITICAL"
+    assert report.risk_level == "critical"
