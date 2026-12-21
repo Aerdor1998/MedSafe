@@ -12,6 +12,7 @@ import os
 import re
 import sys
 from typing import List, Optional, Union
+from urllib.parse import quote
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -460,6 +461,18 @@ class Settings(BaseSettings):
             )
 
         # ==========================================================================
+        # VALIDAÇÃO DE ACESSO ANÔNIMO EM PRODUÇÃO
+        # ==========================================================================
+        # SECURITY: análise anônima expõe endpoints clínicos sem autenticação e
+        # sem dono do registro. Em produção isso nunca pode ser ligado por uma
+        # variável herdada de um .env de desenvolvimento.
+        if is_production and self.allow_anonymous_analysis:
+            raise ValueError(
+                "ALLOW_ANONYMOUS_ANALYSIS cannot be enabled in production. "
+                "Set ALLOW_ANONYMOUS_ANALYSIS=false in environment variables."
+            )
+
+        # ==========================================================================
         # VALIDAÇÃO DE LOG REDACTION EM PRODUÇÃO
         # ==========================================================================
         if is_production and not self.enable_log_redaction:
@@ -470,11 +483,17 @@ class Settings(BaseSettings):
 
     @property
     def database_url_safe(self) -> str:
-        """Retorna a URL do banco de dados"""
+        """Retorna a URL do banco de dados.
+
+        Usuário e senha são percent-encoded: uma senha com ``@``, ``/``, ``:``
+        ou ``#`` montaria uma URL inválida (ou apontaria para outro host).
+        """
         if self.database_url:
             return self.database_url
+        user = quote(self.postgres_user, safe="")
+        password = quote(self.postgres_password, safe="")
         return (
-            f"postgresql://{self.postgres_user}:{self.postgres_password}"
+            f"postgresql://{user}:{password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
 
