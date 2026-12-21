@@ -10,6 +10,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _anonymous_analysis_enabled(monkeypatch):
+    """A autenticação roda antes da validação do corpo; estes testes exercitam
+    apenas o contrato de validação, então usam o modo anônimo (só dev)."""
+    import backend.app.routers.langgraph as langgraph_module
+
+    monkeypatch.setattr(langgraph_module.app_settings, "allow_anonymous_analysis", True)
+
+
 def _validation_locs(response) -> set:
     """Extrai o conjunto de `loc` dos erros de uma resposta 422."""
     return {tuple(err["loc"]) for err in response.json()["detail"]}

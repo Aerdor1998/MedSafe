@@ -97,6 +97,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         docs_url="/docs" if settings.debug else None,
         redoc_url="/redoc" if settings.debug else None,
+        # O schema completo da API também não é público fora de debug.
+        openapi_url="/openapi.json" if settings.debug else None,
     )
 
     # Register middlewares
@@ -105,14 +107,16 @@ def create_app() -> FastAPI:
     # Register routers
     _register_routers(app)
 
-    # Mount static files
-    _mount_static_files(app)
-
-    # Add metrics endpoint
+    # /metrics ANTES do mount de "/": a ordem das rotas decide o match, e o
+    # StaticFiles(html=True) montado em "/" respondia 404 para /metrics — o
+    # Prometheus nunca recebeu uma métrica da API.
     @app.get("/metrics", include_in_schema=False)
     async def metrics(request: Request):
         """Prometheus metrics endpoint"""
         return await metrics_endpoint(request)
+
+    # Mount static files (por último: "/" casa com qualquer caminho)
+    _mount_static_files(app)
 
     return app
 

@@ -7,8 +7,7 @@ from unittest.mock import MagicMock, patch
 
 def test_pharmacist_can_reject_hitl_analysis_and_read_terminal_status(app, client):
     """A pharmacist reviewer can reject a saved analysis without rerunning it."""
-    from backend.app.auth.jwt import get_optional_current_user
-    from backend.app.auth.rbac import can_approve_analysis
+    from backend.app.auth.rbac import analysis_reader, can_approve_analysis
     from backend.app.routers import langgraph as langgraph_module
 
     job = SimpleNamespace(
@@ -68,7 +67,7 @@ def test_pharmacist_can_reject_hitl_analysis_and_read_terminal_status(app, clien
 
     orchestrator = FakeOrchestrator()
     app.dependency_overrides[can_approve_analysis] = lambda: "pharmacist-1"
-    app.dependency_overrides[get_optional_current_user] = lambda: "pharmacist-1"
+    app.dependency_overrides[analysis_reader] = lambda: "pharmacist-1"
     try:
         with patch.object(
             langgraph_module, "get_orchestrator", return_value=orchestrator
@@ -90,7 +89,7 @@ def test_pharmacist_can_reject_hitl_analysis_and_read_terminal_status(app, clien
             status = client.get("/api/v2/status/review-session")
     finally:
         app.dependency_overrides.pop(can_approve_analysis, None)
-        app.dependency_overrides.pop(get_optional_current_user, None)
+        app.dependency_overrides.pop(analysis_reader, None)
 
     assert decision.status_code == 200
     assert decision.json()["status"] == "rejected"

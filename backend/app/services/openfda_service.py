@@ -12,6 +12,7 @@ RESILIENCE PATTERNS:
 
 import asyncio
 import logging
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -29,6 +30,18 @@ logger = logging.getLogger(__name__)
 # - Exceções esperadas: HTTPError, TimeoutException, ConnectError
 OPENFDA_CIRCUIT_FAILURE_THRESHOLD = 3
 OPENFDA_CIRCUIT_RECOVERY_TIMEOUT = 60
+
+
+_UNSAFE_QUERY_CHARS = re.compile(r"[^0-9A-Za-zÀ-ÿ \-\.]")
+
+
+def _query_term(value: str) -> str:
+    """Termo seguro para a sintaxe de busca do openFDA (Lucene).
+
+    O nome era interpolado cru entre aspas: uma aspa no nome do medicamento
+    alterava a consulta e podia trazer a bula de OUTRO fármaco como evidência.
+    """
+    return _UNSAFE_QUERY_CHARS.sub(" ", str(value or "")).strip()[:100]
 
 
 class OpenFDAService:
@@ -160,7 +173,7 @@ class OpenFDAService:
     ) -> List[Dict[str, Any]]:
         """Busca eventos adversos relacionados ao medicamento."""
         params = {
-            "search": f'patient.drug.medicinalproduct:"{drug_name}"',
+            "search": f'patient.drug.medicinalproduct:"{_query_term(drug_name)}"',
             "limit": max(1, min(limit, 100)),
         }
         data = await self._get("event.json", params=params)
@@ -183,7 +196,10 @@ class OpenFDAService:
 
         # Fetch from API (circuit breaker checked in _get)
         params = {
-            "search": f'openfda.generic_name:"{drug_name}" OR openfda.brand_name:"{drug_name}"',
+            "search": (
+                f'openfda.generic_name:"{_query_term(drug_name)}" '
+                f'OR openfda.brand_name:"{_query_term(drug_name)}"'
+            ),
             "limit": 1,
         }
 

@@ -1227,8 +1227,8 @@
                     if (!resp.ok) {
                         const err = await resp.json().catch(() => ({}));
                         const msgs = {
-                            401: 'E-mail ou senha incorretos.',
-                            403: 'Conta bloqueada por tentativas seguidas. Aguarde 30 minutos.',
+                            401: 'E-mail ou senha incorretos. Após várias tentativas seguidas a conta fica bloqueada temporariamente.',
+                            403: 'Conta desativada. Procure o administrador.',
                             429: 'Muitas tentativas. Aguarde um instante e tente de novo.'
                         };
                         // err.detail pode ser string ou lista de erros de validação

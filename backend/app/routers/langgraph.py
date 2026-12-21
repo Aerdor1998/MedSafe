@@ -24,8 +24,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ..auth.jwt import get_current_user, get_optional_current_user
-from ..auth.rbac import can_approve_analysis
+from ..auth.rbac import (
+    analysis_creator,
+    analysis_reader,
+    analysis_reader_required,
+    can_approve_analysis,
+)
 from ..config import settings as app_settings
 from ..db.database import get_db_context
 from ..db.models import AnalysisJob, HITLReview, Report, Triage
@@ -161,6 +165,22 @@ async def _find_existing_job_by_idempotency_key(
                 return job
 
         return None
+
+
+MAX_ACTIVE_JOBS_PER_USER = 5
+
+
+async def _count_active_jobs(user_id: str) -> int:
+    """Jobs do usuário ainda na fila ou em execução."""
+    with get_db_context() as db:
+        return (
+            db.query(AnalysisJob)
+            .filter(
+                AnalysisJob.user_id == user_id,
+                AnalysisJob.status.in_(("pending", "running")),
+            )
+            .count()
+        )
 
 
 # ============================================================================
@@ -426,7 +446,7 @@ class TriageListResponse(BaseModel):
 async def analyze_drug_interaction(
     request: Request,
     data: AnalyzeRequest,
-    current_user: Optional[str] = Depends(get_optional_current_user),
+    current_user: Optional[str] = Depends(analysis_creator),
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> AnalyzeResponse:
     """
@@ -447,12 +467,9 @@ async def analyze_drug_interaction(
     5. Return session_id and status
     """
     try:
-        # Anonymous access is supported only when explicitly enabled via
-        # allow_anonymous_analysis. DEBUG must never widen the auth surface.
-        if not current_user and (
-            not getattr(app_settings, "allow_anonymous_analysis", False)
-        ):
-            raise HTTPException(status_code=401, detail="Authentication required")
+        # Autenticação/autorização: dependência analysis_creator (usuário ativo
+        # com ANALYSIS_CREATE; anônimo só com allow_anonymous_analysis, que é
+        # bloqueado em produção). DEBUG nunca amplia a superfície de acesso.
 
         # A identidade é sempre derivada do JWT. O campo legado user_id do
         # payload jamais pode reatribuir uma análise autenticada.
@@ -460,7 +477,13 @@ async def analyze_drug_interaction(
 
         # Idempotency is opt-in. Automatically hashing a partial clinical
         # payload can collapse two materially different analyses.
-        actual_idempotency_key = idempotency_key.strip() if idempotency_key else None
+        actual_idempotency_key = (
+            idempotency_key.strip()[:MAX_NAME_LENGTH] if idempotency_key else None
+        )
+        # Chamadores anônimos compartilham o id "anonymous": aceitar a chave
+        # devolveria a sessão (e a análise) de OUTRO chamador numa colisão.
+        if not current_user:
+            actual_idempotency_key = None
         if actual_idempotency_key:
             existing_job = await _find_existing_job_by_idempotency_key(
                 actual_idempotency_key, effective_user
@@ -480,6 +503,19 @@ async def analyze_drug_interaction(
                     message="Existing analysis found (idempotent). Check /api/v2/status/{session_id} for results.",
                     created_at=existing_job.created_at,
                 )
+
+        # Um único usuário não pode monopolizar a fila (worker sequencial):
+        # 10 req/min eram 600 jobs/hora atrás dos quais todos os demais esperavam.
+        active_jobs = await _count_active_jobs(effective_user)
+        if active_jobs >= MAX_ACTIVE_JOBS_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Too many analyses in progress. Wait for the current ones "
+                    "to finish before submitting more."
+                ),
+                headers={"Retry-After": "30"},
+            )
 
         # LGPD: avoid logging raw medication/patient details; keep session correlation
         logger.info("New analysis request (user=%s)", effective_user)
@@ -531,7 +567,7 @@ async def analyze_drug_interaction(
 async def get_analysis_status(
     request: Request,
     session_id: str,
-    current_user: Optional[str] = Depends(get_optional_current_user),
+    current_user: Optional[str] = Depends(analysis_reader),
 ) -> AnalyzeResponse:
     """
     Get current status of analysis
@@ -542,19 +578,14 @@ async def get_analysis_status(
     Returns analysis results if completed, or current status if still running
     """
     try:
-        if not current_user and (
-            not getattr(app_settings, "allow_anonymous_analysis", False)
-        ):
-            raise HTTPException(status_code=401, detail="Authentication required")
-
-        logger.info(f"Status check for session: {session_id}")
+        # Autenticação/autorização: dependência analysis_reader.
+        if len(session_id) > MAX_SESSION_ID_LENGTH:
+            raise HTTPException(status_code=404, detail="Session not found")
 
         orchestrator = get_orchestrator()
         job = await orchestrator.get_job_by_session(session_id)
         if not job:
-            raise HTTPException(
-                status_code=404, detail=f"Session {session_id} not found"
-            )
+            raise HTTPException(status_code=404, detail="Session not found")
 
         effective_user = current_user or "anonymous"
         if job.user_id and job.user_id != effective_user:
@@ -808,7 +839,7 @@ async def list_triages(
     page: int = Query(1, ge=1, le=100_000),
     per_page: int = Query(20, ge=1, le=100),
     status: Optional[str] = Query(None, max_length=32),
-    current_user: str = Depends(get_current_user),
+    current_user: str = Depends(analysis_reader_required),
 ) -> TriageListResponse:
     """
     List triages for current user
@@ -867,7 +898,9 @@ async def list_triages(
 @router.get("/triages/{triage_id}/report")
 @limiter.limit("30/minute")
 async def get_triage_report(
-    request: Request, triage_id: UUID, current_user: str = Depends(get_current_user)
+    request: Request,
+    triage_id: UUID,
+    current_user: str = Depends(analysis_reader_required),
 ):
     """
     Get report for a specific triage

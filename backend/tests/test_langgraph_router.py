@@ -15,6 +15,18 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _anonymous_analysis_enabled(monkeypatch):
+    """Modo anônimo (só dev) ligado para estes testes herméticos de contrato.
+
+    A autenticação agora roda como dependência, ANTES da validação do corpo;
+    os testes de autorização vivem em TestAnalysisAccessControl.
+    """
+    import backend.app.routers.langgraph as langgraph_module
+
+    monkeypatch.setattr(langgraph_module.app_settings, "allow_anonymous_analysis", True)
+
+
 def _validation_locs(response) -> set:
     """Extrai o conjunto de `loc` dos erros de uma resposta 422."""
     return {tuple(err["loc"]) for err in response.json()["detail"]}
@@ -40,6 +52,8 @@ def _analysis_backend_mocked() -> Iterator[MagicMock]:
         langgraph_module,
         "_find_existing_job_by_idempotency_key",
         new=idempotency_lookup,
+    ), patch.object(
+        langgraph_module, "_count_active_jobs", new=AsyncMock(return_value=0)
     ), patch.object(
         langgraph_module.app_settings, "allow_anonymous_analysis", True
     ):
@@ -108,8 +122,11 @@ class TestLangGraphEndpoints:
             is None
         )
 
-    def test_explicit_idempotency_key_is_honored(self, client):
+    def test_explicit_idempotency_key_is_honored(self, app, client):
+        from backend.app.auth.rbac import analysis_creator
+
         payload = {"medication": "aspirin", "patient_data": {}}
+        app.dependency_overrides[analysis_creator] = lambda: "user-1"
 
         with _analysis_backend_mocked() as orchestrator:
             response = client.post(
@@ -119,8 +136,25 @@ class TestLangGraphEndpoints:
             )
 
         assert response.status_code == 200
-        orchestrator.idempotency_lookup.assert_awaited_once_with(
-            "retry-123", "anonymous"
+        orchestrator.idempotency_lookup.assert_awaited_once_with("retry-123", "user-1")
+
+    def test_idempotency_key_is_ignored_for_anonymous_callers(self, client):
+        """Anônimos compartilham o id 'anonymous': a chave devolveria a sessão
+        (e a análise) de outro chamador numa colisão."""
+        payload = {"medication": "aspirin", "patient_data": {}}
+
+        with _analysis_backend_mocked() as orchestrator:
+            response = client.post(
+                "/api/v2/analyze",
+                json=payload,
+                headers={"Idempotency-Key": "retry-123"},
+            )
+
+        assert response.status_code == 200
+        orchestrator.idempotency_lookup.assert_not_awaited()
+        assert (
+            orchestrator.create_analysis_job.await_args.kwargs["idempotency_key"]
+            is None
         )
 
     def test_payload_user_id_cannot_spoof_attribution(self, client):
@@ -487,4 +521,129 @@ class TestAnalyzeInputHardening:
 
         assert response.status_code == 422
         assert loc in _validation_locs(response)
+        orchestrator.create_analysis_job.assert_not_awaited()
+
+
+class TestAnalysisAccessControl:
+    """Autorização dos endpoints clínicos (dependência AnalysisAccess)."""
+
+    @pytest.fixture
+    def app(self):
+        from backend.app.routers.langgraph import router
+
+        app = FastAPI()
+        app.include_router(router)
+        return app
+
+    @pytest.fixture
+    def client(self, app):
+        return TestClient(app)
+
+    @staticmethod
+    def _user(role, is_active=True, is_deleted=False):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(role=role, is_active=is_active, is_deleted=is_deleted)
+
+    def _post(self, app, client, user, monkeypatch, anonymous=False):
+        """POST /analyze autenticado como `user` (ou sem token se anonymous)."""
+        import backend.app.auth.rbac as rbac
+        import backend.app.routers.langgraph as langgraph_module
+        from backend.app.auth.jwt import get_optional_current_user
+        from backend.app.db.database import get_db
+
+        monkeypatch.setattr(
+            langgraph_module.app_settings, "allow_anonymous_analysis", False
+        )
+        monkeypatch.setattr(rbac, "get_user_from_db", lambda user_id, db: user)
+        app.dependency_overrides[get_db] = lambda: MagicMock()
+        app.dependency_overrides[get_optional_current_user] = lambda: (
+            None if anonymous else "user-1"
+        )
+        with _analysis_backend_mocked() as orchestrator:
+            monkeypatch.setattr(
+                langgraph_module.app_settings, "allow_anonymous_analysis", False
+            )
+            response = client.post(
+                "/api/v2/analyze", json={"medication": "aspirin", "patient_data": {}}
+            )
+        return response, orchestrator
+
+    def test_anonymous_is_refused_before_body_validation(
+        self, app, client, monkeypatch
+    ):
+        import backend.app.routers.langgraph as langgraph_module
+
+        monkeypatch.setattr(
+            langgraph_module.app_settings, "allow_anonymous_analysis", False
+        )
+
+        response = client.post("/api/v2/analyze", json={})  # corpo inválido
+
+        assert response.status_code == 401  # nunca 422: sem oráculo de validação
+
+    def test_physician_can_create_analysis(self, app, client, monkeypatch):
+        from backend.app.auth.rbac import UserRole
+
+        response, orchestrator = self._post(
+            app, client, self._user(UserRole.PHYSICIAN), monkeypatch
+        )
+
+        assert response.status_code == 200
+        assert orchestrator.create_analysis_job.await_args.kwargs["user_id"] == "user-1"
+
+    def test_readonly_role_cannot_create_analysis(self, app, client, monkeypatch):
+        """ANALYSIS_CREATE existia mas nunca era verificada."""
+        from backend.app.auth.rbac import UserRole
+
+        response, orchestrator = self._post(
+            app, client, self._user(UserRole.READONLY), monkeypatch
+        )
+
+        assert response.status_code == 403
+        orchestrator.create_analysis_job.assert_not_awaited()
+
+    def test_disabled_user_with_valid_token_is_refused(self, app, client, monkeypatch):
+        from backend.app.auth.rbac import UserRole
+
+        response, orchestrator = self._post(
+            app, client, self._user(UserRole.PHYSICIAN, is_active=False), monkeypatch
+        )
+
+        assert response.status_code == 403
+        orchestrator.create_analysis_job.assert_not_awaited()
+
+    def test_deleted_or_unknown_user_is_refused(self, app, client, monkeypatch):
+        from backend.app.auth.rbac import UserRole
+
+        deleted, _ = self._post(
+            app, client, self._user(UserRole.PHYSICIAN, is_deleted=True), monkeypatch
+        )
+        unknown, _ = self._post(app, client, None, monkeypatch)
+
+        assert (deleted.status_code, unknown.status_code) == (401, 401)
+
+    def test_user_with_full_queue_gets_429(self, app, client, monkeypatch):
+        import backend.app.auth.rbac as rbac
+        import backend.app.routers.langgraph as langgraph_module
+        from backend.app.auth.jwt import get_optional_current_user
+        from backend.app.auth.rbac import UserRole
+        from backend.app.db.database import get_db
+
+        monkeypatch.setattr(
+            rbac, "get_user_from_db", lambda uid, db: self._user(UserRole.PHYSICIAN)
+        )
+        app.dependency_overrides[get_db] = lambda: MagicMock()
+        app.dependency_overrides[get_optional_current_user] = lambda: "user-1"
+        with _analysis_backend_mocked() as orchestrator, patch.object(
+            langgraph_module,
+            "_count_active_jobs",
+            new=AsyncMock(return_value=langgraph_module.MAX_ACTIVE_JOBS_PER_USER),
+        ):
+            response = client.post(
+                "/api/v2/analyze", json={"medication": "aspirin", "patient_data": {}}
+            )
+
+        assert response.status_code == 429
+        assert response.headers["Retry-After"] == "30"
         orchestrator.create_analysis_job.assert_not_awaited()

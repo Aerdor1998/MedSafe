@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from PIL import Image
 
 from ..agents.vision import VisionAgent
-from ..auth.jwt import get_optional_current_user
+from ..auth.rbac import analysis_creator
 from ..config import settings as app_settings
 from ..middleware.rate_limit import limiter
 
@@ -21,24 +21,23 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v2/vision", tags=["vision"])
 
+# 40 megapixels: cobre fotos de celular atuais; acima disso é abuso ou erro.
+MAX_IMAGE_PIXELS = 40_000_000
+
 
 @router.post("/analyze")
 @limiter.limit("15/minute")
 async def analyze_vision(
     request: Request,
     file: UploadFile = File(...),
-    current_user: Optional[str] = Depends(get_optional_current_user),
+    current_user: Optional[str] = Depends(analysis_creator),
 ) -> Dict[str, Any]:
     """
     Analyze an uploaded image/PDF and extract medication information.
 
-    Anonymous access is allowed only when explicitly enabled.
+    Requires an active user with ANALYSIS_CREATE (dependency analysis_creator).
+    Anonymous access is allowed only when explicitly enabled, never in production.
     """
-    if not current_user and not getattr(
-        app_settings, "allow_anonymous_analysis", False
-    ):
-        raise HTTPException(status_code=401, detail="Authentication required")
-
     session_id = str(uuid.uuid4())
     raw = await file.read()
     if not raw:
@@ -66,6 +65,13 @@ async def analyze_vision(
     else:
         try:
             with Image.open(BytesIO(raw)) as img:
+                # Dimensões vêm do cabeçalho (sem decodificar): recusa imagens
+                # que estourariam memória ao serem abertas/enviadas ao VLM.
+                width, height = img.size
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise HTTPException(
+                        status_code=413, detail="Image dimensions too large"
+                    )
                 img.verify()  # raises if corrupt/invalid
                 if img.format not in {"JPEG", "PNG"}:
                     raise HTTPException(
@@ -87,5 +93,12 @@ async def analyze_vision(
         },
         session_id=session_id,
     )
+
+    # Falha do OCR/VLM é erro de gateway, não um resultado: antes voltava HTTP
+    # 200 e a tela dizia "texto extraído, mas medicamento não identificado".
+    if isinstance(result, dict) and result.get("status") == "error":
+        raise HTTPException(
+            status_code=502, detail="Document analysis is unavailable. Try again."
+        )
 
     return result

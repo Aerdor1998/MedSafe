@@ -72,6 +72,9 @@ async def _get_redis_client() -> Optional[redis.Redis]:
                 redis_url,
                 decode_responses=True,
                 socket_connect_timeout=2,
+                # Sem timeout de leitura, um Redis travado (não fora do ar)
+                # pendurava TODA requisição autenticada indefinidamente.
+                socket_timeout=2,
             )
             # Test connection
             await _redis_client.ping()
