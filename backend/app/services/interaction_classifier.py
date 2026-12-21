@@ -100,15 +100,23 @@ class InteractionClassifierAgent:
             # ===== CRISE HIPERTENSIVA (IMAO + ESTIMULANTE) =====
             # Esta é uma das interações mais perigosas da farmacologia
             # IMAO + estimulante/simpatomiméticos → crise hipertensiva → AVC/morte
-            "hypertensive_crisis": r"(?i)(hypertensive.*activities|hypertensive.*crisis|hypertension.*crisis)",
-            "hypertensive_increase": r"(?i)(increase.*hypertensive)",
+            # (?<!anti): sem o lookbehind, "antihypertensive activities" casava
+            # aqui e ~3.700 pares de anti-hipertensivos (ex.: enalapril +
+            # metilfenidato, "may DECREASE the antihypertensive activities")
+            # saíam como CRÍTICOS com "uso concomitante contraindicado".
+            "hypertensive_crisis": (
+                r"(?i)((?<!anti)hypertensive.*(activities|crisis)|hypertension.*crisis)"
+            ),
+            "hypertensive_increase": r"(?i)(increase.*(?<!anti)hypertensive)",
             # Coagulação
             "anticoagulant_interaction": r"(?i)(may.*increase.*anticoagulant|anticoagulant.*activities)",
             "bleeding_risk": r"(?i)(bleeding|hemorrhage|haemorrhage)(?!.*decrease)",
             # Toxicidade severa
             "cardiotoxic_increase": r"(?i)(?<!decrease).*increase.*cardiotoxic",
             "hepatotoxic_severe": r"(?i)(severe.*hepatotoxic|hepatic.*failure)",
-            "respiratory_depression": r"(?i)(respiratory.*depression|apnea)",
+            # "depress" cobre "respiratory depression" E o fraseado do CSV
+            # "respiratory depressant activities" (antes classificado LOW).
+            "respiratory_depression": r"(?i)(respiratory.*depress|apnea)",
             "serotonin_syndrome": r"(?i)(serotonin.*syndrome)",
             # Contraindicações absolutas
             "contraindicated": r"(?i)(contraindicated|should not|must not)",
@@ -161,6 +169,29 @@ class InteractionClassifierAgent:
             "serum_concentration_increase": r"(?i)(serum.*concentration.*can.*be.*increased)",
             # Efeitos adversos significativos
             "adverse_effects_increased": r"(?i)(adverse.*effects.*can.*be.*increased|risk.*severity.*adverse)",
+            # "The risk or severity of <evento> can be increased" (hipotensão,
+            # hipercalemia, miopatia...) — mesma família do padrão acima.
+            "risk_severity_increased": r"(?i)(risk or severity of .* can be increased)",
+            # ----------------------------------------------------------------
+            # Templates farmacodinâmicos do CSV que caíam no fallback LOW
+            # (auditoria 2026-12): efeitos aditivos com dano grave conhecido.
+            # A severidade escolhida segue a paridade com os padrões vizinhos
+            # e deve ser revista na validação clínica.
+            # ----------------------------------------------------------------
+            "antihypertensive_increase": r"(?i)(increase.*antihypertensive)",
+            "cns_depression": r"(?i)(central nervous system depressant|CNS depressant)",
+            "serotonergic": r"(?i)(increase.*serotonergic)",
+            "hyperkalemia": r"(?i)(increase.*hyperkalemic)",
+            "arrhythmogenic": r"(?i)(increase.*arrhythmogenic)",
+            "neuromuscular": r"(?i)(increase.*neuromuscular)",
+            "antiplatelet": r"(?i)(increase.*antiplatelet)",
+            "thrombogenic": r"(?i)(increase.*thrombogenic)",
+            "rhabdomyolysis": r"(?i)(rhabdomyolysis|myopath)",
+            "myelosuppression": r"(?i)(increase.*myelosuppressi)",
+            # Mesmo efeito de "serum concentration can be increased", com outra
+            # redação (ex.: lítio + tiazídico: "decrease the excretion rate ...
+            # which could result in a higher serum level").
+            "serum_level_increase": r"(?i)(higher serum level|increased serum concentration)",
         }
 
         # Padrões MEDIUM (cautela necessária)
@@ -174,12 +205,30 @@ class InteractionClassifierAgent:
             "photosensitizing": r"(?i)(photosensitizing.*activities)",
             # Concentração sérica diminuída
             "serum_concentration_decrease": r"(?i)(serum.*concentration.*can.*be.*decreased)",
+            # Perda de efeito terapêutico (absorção/excreção/metabólito ativo)
+            "efficacy_reduced": (
+                r"(?i)(decrease in efficacy|loss in efficacy|reduction in efficacy"
+                r"|lower serum level|reduced serum concentration"
+                r"|absorption.*can.*be.*decreased|decrease effectiveness)"
+            ),
+            "antihypertensive_decrease": r"(?i)(decrease.*antihypertensive)",
+            "hypoglycemia": r"(?i)(hypoglycemic)",
+            "electrolyte_disturbance": (
+                r"(?i)(hypokalemic|hyponatremic|hypernatremic|hypocalcemic"
+                r"|hypercalcemic|hypomagnesemic)"
+            ),
+            # Genéricos: qualquer efeito farmacodinâmico somado ou antagonizado
+            # que não tenha padrão próprio acima exige, no mínimo, cautela.
+            "pharmacodynamic_increase": r"(?i)(may increase the .* activities)",
+            "pharmacodynamic_decrease": r"(?i)(may decrease the .* activities)",
         }
 
         # Padrões BENÉFICOS/LOW (redução de toxicidade = bom)
         self.beneficial_patterns = {
             "decrease_toxicity": r"(?i)(decrease.*the.*(cardiotoxic|hepatotoxic|nephrotoxic|neurotoxic))",
             "protective_effect": r"(?i)(protective|reduce.*risk)",
+            # Único template do CSV sem dano descrito: ganho de eficácia.
+            "efficacy_increase": r"(?i)(therapeutic efficacy .* can be increased)",
         }
 
     def classify_interaction(
@@ -284,15 +333,23 @@ class InteractionClassifierAgent:
             logger.info(f"ℹ️ MÉDIO: {drug1} + {drug2} - {result.reasoning}")
             return result
 
-        # 5. Fallback: LOW (mas com confiança baixa)
+        # 5. Fallback FAIL-SAFE: descrição que nenhum padrão reconhece.
+        # Antes devolvia LOW ("baixo impacto clínico") — uma afirmação que o
+        # sistema não tem como sustentar: 21.991 linhas do CSV, incluindo
+        # depressão do SNC/respiratória, síndrome serotoninérgica e
+        # hipercalemia, saíam como baixo risco só por não casarem com um regex.
+        # Uma interação registrada e não classificada exige cautela.
         result = ClassificationResult(
-            severity=SeverityLevel.LOW,
-            confidence=0.60,
-            reasoning="Nenhum padrão de alto risco identificado. Interação de baixo impacto clínico.",
+            severity=SeverityLevel.MEDIUM,
+            confidence=0.50,
+            reasoning=(
+                "Interação registrada sem padrão de severidade reconhecido. "
+                "Classificada como MODERADA por precaução."
+            ),
             matched_patterns=[],
-            clinical_category="Geral",
+            clinical_category="Não classificada",
         )
-        logger.info(f"✓ BAIXO: {drug1} + {drug2} - {result.reasoning}")
+        logger.info(f"ℹ️ MÉDIO (não classificada): {drug1} + {drug2}")
         return result
 
     def _check_high_risk_drug_classes(
@@ -407,6 +464,25 @@ class InteractionClassifierAgent:
             "bioavailability": "Farmacocinética",
             # IMAO
             "maoi_interaction": "IMAO-Crítico",
+            # Templates farmacodinâmicos (auditoria 2026-12)
+            "risk_severity_increased": "Farmacológica",
+            "antihypertensive_increase": "Cardiovascular",
+            "antihypertensive_decrease": "Cardiovascular",
+            "arrhythmogenic": "Cardiovascular",
+            "hyperkalemia": "Eletrólitos",
+            "electrolyte_disturbance": "Eletrólitos",
+            "cns_depression": "Neurológica",
+            "serotonergic": "Neurológica",
+            "neuromuscular": "Neurológica",
+            "antiplatelet": "Coagulação",
+            "thrombogenic": "Coagulação",
+            "rhabdomyolysis": "Muscular",
+            "myelosuppression": "Hematológica",
+            "serum_level_increase": "Farmacocinética",
+            "serum_concentration_increase": "Farmacocinética",
+            "serum_concentration_decrease": "Farmacocinética",
+            "efficacy_reduced": "Farmacocinética",
+            "hypoglycemia": "Metabólica",
         }
         return category_map.get(pattern_name, "Farmacológica")
 

@@ -28,6 +28,14 @@ from backend.app.services.interaction_classifier import (
 # =============================================================================
 
 
+# Linha de base LOW explícita para os testes de ajuste por contexto do paciente.
+# (Uma descrição não reconhecida deixou de ser LOW: o fallback é MEDIUM.)
+LOW_BASELINE_DESCRIPTION = (
+    "The therapeutic efficacy of OtherDrug can be increased when used in "
+    "combination with BaseDrug."
+)
+
+
 @pytest.fixture
 def rules_engine():
     """Get rules engine instance"""
@@ -280,7 +288,7 @@ class TestInteractionClassifier:
     def test_adjust_for_pregnant_teratogen(self, classifier):
         """Test severity adjustment for teratogenic drug in pregnancy"""
         result = classifier.classify_interaction(
-            description="Some interaction", drug1="Warfarin", drug2="OtherDrug"
+            description=LOW_BASELINE_DESCRIPTION, drug1="Warfarin", drug2="OtherDrug"
         )
 
         patient_context = {
@@ -299,7 +307,7 @@ class TestInteractionClassifier:
     def test_adjust_for_pediatric_contraindication(self, classifier):
         """Test severity adjustment for contraindicated drug in pediatrics"""
         result = classifier.classify_interaction(
-            description="Some interaction", drug1="Aspirin", drug2="OtherDrug"
+            description=LOW_BASELINE_DESCRIPTION, drug1="Aspirin", drug2="OtherDrug"
         )
 
         patient_context = {
@@ -317,7 +325,7 @@ class TestInteractionClassifier:
     def test_adjust_for_elderly_beers_list(self, classifier):
         """Test severity adjustment for Beers list drug in elderly"""
         result = classifier.classify_interaction(
-            description="Some interaction", drug1="Diazepam", drug2="OtherDrug"
+            description=LOW_BASELINE_DESCRIPTION, drug1="Diazepam", drug2="OtherDrug"
         )
 
         patient_context = {
@@ -338,7 +346,7 @@ class TestInteractionClassifier:
     def test_adjust_for_renal_impairment(self, classifier):
         """Test severity adjustment for nephrotoxic drug with renal impairment"""
         result = classifier.classify_interaction(
-            description="Some interaction", drug1="Metformin", drug2="OtherDrug"
+            description=LOW_BASELINE_DESCRIPTION, drug1="Metformin", drug2="OtherDrug"
         )
 
         patient_context = {
@@ -588,7 +596,7 @@ class TestIntegration:
 
         # Step 1: Classify with context
         result = classifier.classify_with_patient_context(
-            description="Some interaction",
+            description=LOW_BASELINE_DESCRIPTION,
             drug1="Metformin",
             drug2="Furosemide",
             patient_context=patient_dict,
