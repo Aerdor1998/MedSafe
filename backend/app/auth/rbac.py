@@ -10,14 +10,14 @@ FASE 1.2: Audit logging integration
 
 import logging
 from enum import Enum
-from typing import List
+from typing import List, Optional
 
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from ..db.database import get_db
 from ..utils.audit_logger import audit_logger
-from .jwt import get_current_user
+from .jwt import get_current_user, get_optional_current_user
 
 logger = logging.getLogger(__name__)
 
@@ -388,9 +388,76 @@ require_authenticated = RoleChecker(
 )
 
 
+class AnalysisAccess:
+    """Autorização dos endpoints clínicos (análise, status, triagens, visão).
+
+    Esses endpoints validavam apenas a assinatura do JWT: um usuário
+    desativado ou removido continuava criando e lendo registros até o token
+    expirar, e o papel READONLY ("auditor") conseguia criar análises — a
+    permissão ``ANALYSIS_CREATE`` existia e nunca era verificada.
+
+    Com ``allow_anonymous=True`` o acesso sem token segue a flag
+    ``ALLOW_ANONYMOUS_ANALYSIS`` (bloqueada em produção); com token, o usuário
+    é sempre conferido no banco.
+    """
+
+    def __init__(self, permission: Permission, allow_anonymous: bool = False):
+        self.permission = permission
+        self.allow_anonymous = allow_anonymous
+
+    async def __call__(
+        self,
+        current_user: Optional[str] = Depends(get_optional_current_user),
+        db: Session = Depends(get_db),
+    ) -> Optional[str]:
+        from ..config import settings as app_settings
+
+        if not current_user:
+            if self.allow_anonymous and getattr(
+                app_settings, "allow_anonymous_analysis", False
+            ):
+                return None
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        user = get_user_from_db(current_user, db)
+        if not user or getattr(user, "is_deleted", False):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is disabled",
+            )
+        if not check_permission(user.role, self.permission):
+            logger.warning(
+                "AnalysisAccess: denied user=%s role=%s permission=%s",
+                current_user,
+                getattr(user.role, "value", user.role),
+                self.permission.value,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Missing permissions: ['{self.permission.value}']",
+            )
+        return current_user
+
+
 # ============================================================================
 # PERMISSION-BASED DEPENDENCIES
 # ============================================================================
+
+# Endpoints clínicos: usuário ativo + permissão (anônimo só fora de produção,
+# com ALLOW_ANONYMOUS_ANALYSIS).
+analysis_creator = AnalysisAccess(Permission.ANALYSIS_CREATE, allow_anonymous=True)
+analysis_reader = AnalysisAccess(Permission.ANALYSIS_READ, allow_anonymous=True)
+analysis_reader_required = AnalysisAccess(Permission.ANALYSIS_READ)
 
 # Analysis permissions
 can_create_analysis = PermissionChecker([Permission.ANALYSIS_CREATE])

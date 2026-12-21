@@ -24,12 +24,26 @@ from ..services.clinical_rules import (
     PatientContext,
     calculate_gfr_cockroft_gault,
     get_rules_engine,
+    pending_review_recommendations,
 )
-from ..services.drug_interactions import get_interaction_service, normalize_drug_name
+from ..services.drug_interactions import (
+    InteractionBaseUnavailable,
+    get_interaction_service,
+    normalize_drug_name,
+)
+from ..services.patient_safety_rules import (
+    clean_drug_term,
+    split_medications,
+    unresolved_allergies,
+)
 from .base_agent import BaseAgent
 from .state import MedSafeState, RiskLevel
 
 logger = logging.getLogger(__name__)
+
+
+# Marcador em sources_used quando o CSV de interações não pôde ser lido.
+INTERACTION_BASE_UNAVAILABLE = "interaction_base_unavailable"
 
 
 class ClinicalAgent(BaseAgent):
@@ -108,6 +122,11 @@ Seja minucioso, preciso e baseado em evidências.
             "recommendations_text": "",
         }
         llm_failed = False
+        # True quando a própria análise determinística quebrou (ex.: banco fora
+        # durante a busca de interações). Nesse caso NÃO há resultado confiável.
+        analysis_failed = False
+        # True quando o CSV de interações não pôde ser lido nesta análise.
+        interaction_base_down = False
 
         # Analysis metadata for observability
         analysis_metadata = {
@@ -149,6 +168,7 @@ Seja minucioso, preciso e baseado em evidências.
                 medication_text, patient_data
             )
             analysis_metadata["sources_used"] = sources_used
+            interaction_base_down = INTERACTION_BASE_UNAVAILABLE in sources_used
 
             # Assess evidence quality for low-evidence marker
             evidence_quality = self._assess_evidence_quality(interactions, sources_used)
@@ -216,7 +236,12 @@ Seja minucioso, preciso e baseado em evidências.
             # Step 5b: Guardrail — medicamento não identificado nas bases.
             # "Nenhuma interação encontrada" para droga desconhecida é
             # falso-negativo perigoso: força revisão humana e aviso visível.
-            unidentified = self._find_unidentified_drugs(medication_text)
+            # Cobre o medicamento novo E os medicamentos em uso: um item em uso
+            # não reconhecido (ex.: "varfarina 5mg 1x/dia" antes da limpeza de
+            # dose) fazia a regra da varfarina nunca casar, sem nenhum aviso.
+            unidentified = self._find_unidentified_drugs(
+                medication_text, patient_data.get("current_medications")
+            )
             if unidentified:
                 needs_escalation = True
                 nomes = ", ".join(sorted(unidentified))
@@ -225,7 +250,43 @@ Seja minucioso, preciso e baseado em evidências.
                     f"{nomes}. A análise de interações pode estar incompleta — "
                     "revisão humana obrigatória."
                 )
-                logger.warning(f"⚠️ HITL por medicamento não identificado: {nomes}")
+                logger.warning(
+                    "⚠️ HITL por medicamento não identificado (%d item(ns))",
+                    len(unidentified),
+                )
+
+            # Step 5b': base de interações indisponível — "nenhuma interação"
+            # não significa nada sem a base.
+            if interaction_base_down:
+                needs_escalation = True
+                analysis_metadata["partial_analysis"] = True
+                escalation_reasons.append(
+                    "Base de interações medicamentosas indisponível: apenas as "
+                    "regras críticas curadas foram aplicadas. Revisão humana "
+                    "obrigatória."
+                )
+
+            # Step 5c: alergia que o sistema não reconheceu como fármaco/classe
+            # não pode ser tratada como "sem conflito".
+            unknown_allergies = unresolved_allergies(
+                patient_data.get("allergies") or [], self._is_identified_drug
+            )
+            if unknown_allergies:
+                needs_escalation = True
+                escalation_reasons.append(
+                    "Alergia(s) não reconhecida(s) como medicamento ou classe: "
+                    f"{', '.join(sorted(unknown_allergies))}. Conferência manual "
+                    "de reatividade cruzada necessária."
+                )
+
+            # Step 5d: lactação — não há regras determinísticas de lactação;
+            # o caso nunca é liberado sem revisão.
+            if patient_data.get("lactating"):
+                needs_escalation = True
+                escalation_reasons.append(
+                    "Lactante: compatibilidade com a amamentação não é avaliada "
+                    "automaticamente — revisão humana obrigatória."
+                )
 
             # Step 6: Generate structured recommendations
             self.agent_logger.progress("Gerando recomendacoes estruturadas")
@@ -299,8 +360,21 @@ Seja minucioso, preciso e baseado em evidências.
         except Exception as e:
             self.agent_logger.error("Falha na análise clínica", exc_info=True)
             logger.error(f"ClinicalAgent critical error: {e}")
-            # Even on critical error, try to preserve any partial results
-            # The error will be logged but we'll return what we have
+            # FAIL-SAFE: preserva achados parciais, mas nunca os apresenta como
+            # análise concluída. Sem isto o estado saía com risk_level=LOW,
+            # requires_human_review=False e status "analyzed" mesmo quando a
+            # busca de interações tinha falhado antes de encontrar qualquer coisa.
+            analysis_failed = True
+            analysis_metadata["fallback_triggered"] = True
+            analysis_metadata["partial_analysis"] = True
+            analysis_metadata["analysis_error"] = type(e).__name__
+            recommendations["escalation_needed"] = True
+            recommendations["escalation_reasons"] = list(
+                recommendations.get("escalation_reasons") or []
+            ) + [
+                "Falha interna durante a análise clínica: resultado incompleto. "
+                "Revisão humana obrigatória."
+            ]
 
         # Step 5: Calculate confidence score (doesn't need LLM)
         try:
@@ -313,6 +387,19 @@ Seja minucioso, preciso e baseado em evidências.
                 confidence = max(0.3, confidence * 0.7)  # Reduce by 30% but min 0.3
         except Exception:
             confidence = 0.5 if interactions or contraindications else 0.3
+        if analysis_failed:
+            confidence = min(confidence, 0.3)
+
+        # Análise parcial ou pendente de revisão com risco "baixo": o template
+        # padrão diz "Pode ser prescrito normalmente", o que contradiz a
+        # exigência de revisão humana. Troca por orientação neutra.
+        partial = llm_failed or analysis_failed or interaction_base_down
+        if (partial or recommendations.get("escalation_needed")) and (
+            risk_level == RiskLevel.LOW
+        ):
+            recommendations["structured"] = pending_review_recommendations(
+                recommendations.get("structured"), partial=partial
+            )
 
         # Prepare state updates - ALWAYS return interactions/contraindications if found
         # Include escalation info from rules engine
@@ -338,7 +425,7 @@ Seja minucioso, preciso e baseado em evidências.
             ),
             "dosage_adjustments": recommendations.get("dosage_adjustments", []),
             "adverse_reactions": recommendations.get("adverse_reactions", []),
-            "status": "analyzed" if not llm_failed else "analyzed_partial",
+            "status": ("analyzed_partial" if partial else "analyzed"),
             # New structured recommendations
             "structured_recommendations": recommendations.get("structured", {}),
             # Escalation info for SafetyAgent/HITL
@@ -420,8 +507,9 @@ Seja minucioso, preciso e baseado em evidências.
             bool: True if patient is considered high-risk
         """
         # Age-based risk
-        age = patient_data.get("age", 0)
-        if age >= 75 or age <= 2:
+        # Idade ausente (None) não é idade zero: só classifica com valor real.
+        age = patient_data.get("age")
+        if isinstance(age, (int, float)) and (age >= 75 or age <= 2):
             return True
 
         # Pregnancy
@@ -566,13 +654,13 @@ Seja minucioso, preciso e baseado em evidências.
         )
         sources_used = []
 
-        current_medications = patient_data.get("current_medications", [])
-
-        # Split medication_text if it's comma-separated (legacy format)
-        medications_to_check = [
-            m.strip() for m in medication_text.split(",") if m.strip()
-        ]
-        if len(medications_to_check) <= 1:
+        # Tokenizador e limpeza únicos (dose, posologia, sal) para o
+        # medicamento novo e para os em uso.
+        current_medications = self._clean_medication_list(
+            patient_data.get("current_medications", [])
+        )
+        medications_to_check = self._clean_medication_list([medication_text])
+        if not medications_to_check:
             medications_to_check = [medication_text]
 
         # ROOT CAUSE FIX: interações também devem ser checadas ENTRE os
@@ -601,9 +689,16 @@ Seja minucioso, preciso e baseado em evidências.
 
         # 1) CSV local (rápido) - check each medication
         for drug in medications_to_check:
-            csv_interactions = self.interaction_service.find_interactions(
-                drug_name=drug, other_drugs=_others_for(drug)
-            )
+            try:
+                csv_interactions = self.interaction_service.find_interactions(
+                    drug_name=drug, other_drugs=_others_for(drug)
+                )
+            except InteractionBaseUnavailable:
+                # Segue para as regras curadas (pares críticos), mas registra a
+                # indisponibilidade: process() exige revisão humana.
+                if INTERACTION_BASE_UNAVAILABLE not in sources_used:
+                    sources_used.append(INTERACTION_BASE_UNAVAILABLE)
+                csv_interactions = []
             if csv_interactions:
                 for i in csv_interactions:
                     i["source"] = "csv"
@@ -783,12 +878,19 @@ Seja minucioso, preciso e baseado em evidências.
         allergies = patient_data.get("allergies", [])
         pregnant = bool(patient_data.get("pregnant"))
 
+        # TFG estimada (Cockcroft-Gault) entra nas regras de função renal
+        # quando a TFG não foi informada diretamente.
+        if patient_data.get("gfr") is None:
+            estimated_gfr = self._build_patient_context(patient_data).gfr
+            if estimated_gfr is not None:
+                patient_data = {**patient_data, "gfr": round(estimated_gfr, 1)}
+
         # ROOT CAUSE FIX: dividir texto separado por vírgula antes de
         # consultar o identificador de drogas. Antes, a string combinada
         # inteira (ex: "varfarina, aspirina") era enviada como um único
         # nome e falhava a identificação ("Medicamento não identificado").
-        drugs_to_check = [m.strip() for m in medication_text.split(",") if m.strip()]
-        if len(drugs_to_check) <= 1:
+        drugs_to_check = self._clean_medication_list([medication_text])
+        if not drugs_to_check:
             drugs_to_check = [medication_text]
 
         # Use existing DrugInteractionService (por medicamento individual)
@@ -800,6 +902,7 @@ Seja minucioso, preciso e baseado em evidências.
                 patient_conditions=conditions,
                 allergies=allergies,
                 pregnant=pregnant,
+                patient_data=patient_data,
             ):
                 key = (c.get("type", ""), c.get("description", ""))
                 if key in seen:
@@ -854,28 +957,38 @@ Seja minucioso, preciso e baseado em evidências.
             )
         return derived
 
-    def _find_unidentified_drugs(self, medication_text: str) -> List[str]:
-        """Nomes da prescrição que o identificador híbrido NÃO resolveu.
+    @staticmethod
+    def _clean_medication_list(items: Any) -> List[str]:
+        """Itens individuais e limpos de uma lista/campo de medicamentos."""
+        cleaned: List[str] = []
+        for item in items or []:
+            for part in split_medications(item):
+                term = clean_drug_term(part)
+                if term and term not in cleaned:
+                    cleaned.append(term)
+        return cleaned
+
+    @staticmethod
+    def _is_identified_drug(name: str) -> bool:
+        """True se o identificador híbrido resolve o nome para um fármaco."""
+        from ..services.drug_identifier import IdentificationMethod
+
+        identifier = get_interaction_service().drug_identifier
+        return identifier.identify(name).method != IdentificationMethod.NOT_FOUND
+
+    def _find_unidentified_drugs(
+        self, medication_text: str, current_medications: Any = None
+    ) -> List[str]:
+        """Nomes (novo medicamento + em uso) que o identificador NÃO resolveu.
 
         Uma análise "sem interações" para droga desconhecida é um
         falso-negativo perigoso — o chamador deve escalar para HITL.
         """
-        import re as _re
-
         try:
-            from ..services.drug_identifier import IdentificationMethod
-
-            identifier = get_interaction_service().drug_identifier
-            names = [
-                n.strip()
-                for n in _re.split(r"[,;+\n]", medication_text or "")
-                if n.strip()
-            ]
-            return [
-                n
-                for n in names
-                if identifier.identify(n).method == IdentificationMethod.NOT_FOUND
-            ]
+            names = self._clean_medication_list(
+                [medication_text] + list(current_medications or [])
+            )
+            return [n for n in names if not self._is_identified_drug(n)]
         except Exception as exc:  # guardrail nunca derruba a análise
             logger.warning(f"Guardrail de identificação falhou: {exc}")
             return []
@@ -1035,15 +1148,13 @@ Regras:
         if data is None:
             # Fallback: extração por keywords do texto livre (comportamento
             # antigo), agora filtrando cabeçalhos markdown.
-            logger.warning(
-                "Deliberação estruturada falhou (JSON inválido 2x); "
-                "usando extração por texto"
-            )
-            return {
-                "dosage_adjustments": self._extract_dosage_adjustments(raw),
-                "adverse_reactions": self._extract_adverse_reactions(raw),
-                "recommendations_text": raw,
-            }
+            # FAIL-SAFE: sem JSON válido não há deliberação do LLM — perde-se a
+            # única rede que eleva o risco além das regras. Antes devolvia texto
+            # raspado por keywords e o status seguia "analyzed" como se nada
+            # tivesse acontecido. Agora é tratado como LLM indisponível:
+            # análise parcial + revisão humana (ver process()).
+            logger.warning("Deliberação estruturada falhou (JSON inválido 2x)")
+            raise ValueError("LLM returned an unparseable deliberation twice")
 
         return self._normalize_deliberation(data, medication, raw)
 
@@ -1402,7 +1513,10 @@ Regras:
             age = patient_data.get("age")
             weight = patient_data.get("weight")
             creatinine = patient_data.get("creatinine")
-            sex = patient_data.get("sex", "M")
+            # Sexo ausente: usa o fator feminino (0,85), que dá a estimativa
+            # MAIS BAIXA de função renal — o lado seguro. O default "M" antigo
+            # superestimava a TFG de mulheres, e sex=None explícito quebrava.
+            sex = patient_data.get("sex") or "F"
             if age and weight and creatinine:
                 gfr = calculate_gfr_cockroft_gault(age, weight, creatinine, sex)
 
@@ -1419,6 +1533,30 @@ Regras:
             conditions=patient_data.get("conditions", []),
             allergies=patient_data.get("allergies", []),
             current_medications=patient_data.get("current_medications", []),
+        )
+
+    def structured_recommendations_for(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Recomendações estruturadas para o risco FINAL do estado.
+
+        As recomendações eram geradas uma vez, com o risco das regras, ANTES de
+        o LLM e o SafetyAgent poderem elevá-lo: o laudo saía com o selo "Alto"
+        e o texto "INTERACAO DE BAIXO RISCO". O grafo chama este método depois
+        da validação de segurança.
+        """
+        interactions = list(state.get("interactions") or [])
+        contraindications = list(state.get("contraindications") or [])
+        risk = state.get("risk_level")
+        severity = str(getattr(risk, "value", risk) or "low").lower()
+        if severity not in {"critical", "high", "medium", "low"}:
+            severity = "low"
+        return self.rules_engine.generate_structured_recommendations(
+            severity=severity,
+            category=self._get_primary_category(interactions, contraindications),
+            interactions=interactions,
+            contraindications=contraindications,
+            patient_context=self._build_patient_context(
+                state.get("patient_data") or {}
+            ),
         )
 
     def _get_primary_category(

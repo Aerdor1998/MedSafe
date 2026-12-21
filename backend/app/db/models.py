@@ -56,7 +56,8 @@ class Triage(Base):
     user_id = Column(String, nullable=True, index=True)
 
     # Dados demográficos
-    age = Column(Integer, nullable=False)
+    # Nulo = idade não informada (a API aceita; nunca gravar 0 como placeholder)
+    age = Column(Integer, nullable=True)
     weight = Column(Float, nullable=True)
     pregnant = Column(Boolean, default=False)
 
@@ -340,7 +341,9 @@ class HITLReview(Base):
     session_id = Column(String, nullable=False, index=True)
     job_id = Column(
         UUID(as_uuid=True) if POSTGRES_AVAILABLE else String(36),
-        ForeignKey("analysis_jobs.id"),
+        # SET NULL: a retenção LGPD elimina o job; a revisão fica rastreável
+        # por session_id (migração 009).
+        ForeignKey("analysis_jobs.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )

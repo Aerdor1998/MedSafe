@@ -7,6 +7,10 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
+# Menor privilégio: nenhum job deste workflow escreve no repositório.
+permissions:
+  contents: read
+
 env:
   PYTHON_VERSION: "3.12"
   POSTGRES_USER: medsafe
@@ -22,6 +26,7 @@ jobs:
   lint:
     name: 🔍 Lint & Code Quality
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     
     steps:
       - name: 📥 Checkout code
@@ -50,11 +55,7 @@ jobs:
         run: flake8 backend/ --max-line-length=120 --extend-ignore=E203,W503
         continue-on-error: false
       
-      - name: 🔒 Run Bandit security scan
-        run: |
-          pip install bandit
-          bandit -r backend/app/ -ll -ii --exclude "**/tests/**"
-        continue-on-error: true
+      # Bandit roda (bloqueante) no job security-scan.
 
   # =================================================================
   # JOB 2: Type Checking
@@ -62,6 +63,7 @@ jobs:
   type-check:
     name: 📊 Type Checking
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     
     steps:
       - name: 📥 Checkout code
@@ -89,10 +91,13 @@ jobs:
   unit-tests:
     name: 🧪 Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # MESMA imagem do docker-compose.prod.yml: as migrações e os testes de
+        # integração rodam no motor de produção (antes o CI usava pg16).
+        image: ankane/pgvector:v0.5.1
         env:
           POSTGRES_USER: ${{ env.POSTGRES_USER }}
           POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
@@ -139,8 +144,11 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           SECRET_KEY: ${{ env.SECRET_KEY }}
           JWT_SECRET: ${{ env.JWT_SECRET }}
+        # alembic/tests: migrações de seed/rotação do admin — antes fora do CI.
+        # backend/tests/test_postgres_integration.py cria um banco descartável e
+        # aplica `alembic upgrade head` do zero no Postgres do serviço acima.
         run: |
-          pytest backend/tests/ \
+          pytest backend/tests/ alembic/tests/ \
             --ignore=backend/tests/e2e/ \
             -v \
             --tb=short \
@@ -163,11 +171,14 @@ jobs:
   integration-tests:
     name: 🔗 Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [lint, unit-tests]
     
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # MESMA imagem do docker-compose.prod.yml: as migrações e os testes de
+        # integração rodam no motor de produção (antes o CI usava pg16).
+        image: ankane/pgvector:v0.5.1
         env:
           POSTGRES_USER: ${{ env.POSTGRES_USER }}
           POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
@@ -209,11 +220,15 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           SECRET_KEY: ${{ env.SECRET_KEY }}
           JWT_SECRET: ${{ env.JWT_SECRET }}
+        # --no-cov: este job roda só um subconjunto (-k integration); o gate de
+        # cobertura (60%, pytest.ini da raiz) pertence ao job de testes unitários,
+        # que mede a suíte inteira. Sem isso o subconjunto reprova por cobertura.
         run: |
           pytest backend/tests/ \
             -k "integration" \
             -v \
-            --tb=short
+            --tb=short \
+            --no-cov
 
   # =================================================================
   # JOB 5: Security Scan
@@ -221,6 +236,7 @@ jobs:
   security-scan:
     name: 🔒 Security Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [lint]
     
     steps:
@@ -238,10 +254,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install safety bandit pip-audit
       
-      - name: 🔍 Check dependencies for vulnerabilities (Safety)
-        run: safety check -r requirements.txt --output json
-        continue-on-error: true
-      
+      # pip-audit sobre o lockfile é o gate de dependências (bloqueante). O
+      # passo antigo do Safety rodava sobre faixas não fixadas e nunca bloqueava.
       - name: 🔍 Check dependencies for vulnerabilities (pip-audit)
         run: pip-audit -r requirements.lock
       
@@ -268,6 +282,7 @@ jobs:
   docker-build:
     name: 🐳 Docker Build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [unit-tests]
     
     steps:
@@ -286,6 +301,22 @@ jobs:
           tags: medsafe:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # A imagem nunca era EXECUTADA no CI: um erro de import ou a falta da base
+      # de interações só apareciam no deploy.
+      - name: 🚦 Smoke test da imagem
+        run: |
+          docker run --rm \
+            -e TESTING=true -e DEBUG=true \
+            -e SECRET_KEY="${{ env.SECRET_KEY }}" \
+            -e JWT_SECRET="${{ env.JWT_SECRET }}" \
+            -e POSTGRES_PASSWORD="${{ env.POSTGRES_PASSWORD }}" \
+            medsafe:test sh -c '
+              test "$(id -u)" != "0" &&
+              test -s /app/data/db_drug_interactions.csv &&
+              python -c "import backend.app.main, backend.app.workers.analysis_worker, backend.app.workers.data_retention_worker" &&
+              alembic heads
+            '
       
       # Imagem oficial do Trivy (evita o install.sh do trivy-action, que falha
       # ao baixar o binário do GitHub Releases dentro do runner)

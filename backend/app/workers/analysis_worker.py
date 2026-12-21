@@ -38,8 +38,13 @@ DEFAULT_STALE_JOB_SECONDS = 600.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 300.0
 
 
+# Intervalo entre varreduras periódicas de jobs órfãos (além da do boot).
+DEFAULT_STALE_SWEEP_SECONDS = 60.0
+
+
 def _utcnow() -> datetime:
-    return datetime.utcnow()
+    """UTC naive (mesma convenção das comparações em _recover_stale_jobs)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _as_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -177,6 +182,19 @@ async def _execute_job(job_id: str) -> None:
                 if report_id:
                     result.setdefault("report_id", report_id)
 
+        # FAIL-SAFE: erro registrado por qualquer agente (ex.: RAG fora, etapa
+        # que lançou exceção) nunca termina como análise concluída e limpa.
+        if isinstance(result, dict) and result.get("error"):
+            reasons = list(result.get("escalation_reasons") or [])
+            note = (
+                "Uma etapa da análise automática falhou: resultado possivelmente "
+                "incompleto. Revisão humana obrigatória."
+            )
+            if note not in reasons:
+                reasons.append(note)
+            result["requires_human_review"] = True
+            result["escalation_reasons"] = reasons
+
         requires_review = (
             bool(result.get("requires_human_review", False))
             if isinstance(result, dict)
@@ -198,10 +216,12 @@ async def _execute_job(job_id: str) -> None:
 
     except Exception as e:
         logger.error("Worker job failed job=%s err=%s", job_id, e, exc_info=True)
+        # last_error é devolvido por /api/v2/admin/jobs: guarda só a classe do
+        # erro — str(e) pode embutir valores do paciente (ex.: parâmetros SQL).
         await orchestrator.update_job(
             job_id=job_id,
             status="failed",
-            last_error=str(e),
+            last_error=f"Analysis failed ({type(e).__name__})",
             finished_at=_utcnow(),
             increment_retries=True,
         )
@@ -236,7 +256,11 @@ def _requeue_or_fail(job: AnalysisJob, reason: str) -> str:
 
 def _recover_stale_jobs(stale_seconds: Optional[float] = None) -> int:
     """
-    Reenfileira no boot os jobs presos em 'running' além do limiar.
+    Reenfileira os jobs presos em 'running' além do limiar.
+
+    Roda no boot E periodicamente (ver _run_loop). Só no boot não bastava: após
+    OOM-kill ou reboot o Docker reinicia o worker em segundos, o job órfão ainda
+    está "recente" (< limiar) e era pulado — ficando em 'running' para sempre.
 
     Um job fica preso quando o worker morre mid-job (deploy, SIGKILL, OOM):
     sem isso, a análise clínica fica em 'running' para sempre e ninguém é
@@ -272,10 +296,10 @@ def _recover_stale_jobs(stale_seconds: Optional[float] = None) -> int:
             new_status = _requeue_or_fail(
                 job,
                 f"Job preso em 'running' por mais de {stale_seconds:.0f}s "
-                "(provável restart do worker); recuperado no boot",
+                "(provável restart do worker); recuperado automaticamente",
             )
             logger.warning(
-                "Job %s órfão em 'running' recuperado no boot: novo status=%s "
+                "Job %s órfão em 'running' recuperado: novo status=%s "
                 "(retries=%s/%s)",
                 job.id,
                 new_status,
@@ -338,18 +362,42 @@ async def _run_loop(
     shutdown_event: asyncio.Event,
     idle_sleep: float,
     drain_timeout: float,
+    recover_stale: Optional[Callable[[], int]] = None,
+    stale_sweep_interval: float = DEFAULT_STALE_SWEEP_SECONDS,
 ) -> None:
     """
     Loop principal do worker com drain gracioso.
+
+    Quando ocioso, varre periodicamente jobs órfãos em 'running' (``recover_stale``).
 
     Enquanto o shutdown não for solicitado, reivindica e executa jobs. Quando
     SIGTERM/SIGINT chega no meio de um job, espera até `drain_timeout`s pelo
     término; se estourar, cancela a execução e devolve o job para 'pending'
     (ou 'failed', se esgotou retries) em vez de abandoná-lo em 'running'.
     """
+    loop = asyncio.get_running_loop()
+    last_sweep = loop.time()
+
     while not shutdown_event.is_set():
-        job_id = claim_job()
+        try:
+            job_id = claim_job()
+        except Exception:
+            # Blip de banco não pode derrubar o worker: tenta de novo no próximo ciclo
+            logger.exception("Falha ao reivindicar job; nova tentativa em breve")
+            job_id = None
+
         if not job_id:
+            if recover_stale and loop.time() - last_sweep >= stale_sweep_interval:
+                last_sweep = loop.time()
+                try:
+                    recovered = recover_stale()
+                    if recovered:
+                        logger.warning(
+                            "Varredura periódica recuperou %d job(s) órfão(s)",
+                            recovered,
+                        )
+                except Exception:
+                    logger.exception("Falha na varredura de jobs órfãos")
             # Sleep interrompível: acorda imediatamente se o shutdown chegar
             try:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=idle_sleep)
@@ -365,7 +413,21 @@ async def _run_loop(
             )
 
             if job_task in done:
-                job_task.result()  # propaga exceções fora do try de _execute_job
+                # _execute_job trata as falhas da análise; o que escapa daqui é
+                # falha ao GRAVAR o resultado (ex.: banco fora). Antes a exceção
+                # matava o processo e o job ficava em 'running'.
+                exc = job_task.exception()
+                if exc is not None:
+                    logger.error(
+                        "Job %s terminou com erro não tratado: %s",
+                        job_id,
+                        type(exc).__name__,
+                        exc_info=exc,
+                    )
+                    with contextlib.suppress(Exception):
+                        _release_job(
+                            job_id, "Falha ao persistir o resultado da análise"
+                        )
                 continue
 
             # Shutdown chegou com job em andamento: drenar
@@ -419,11 +481,36 @@ def _get_claim_function():
         return _claim_next_job
 
 
+def _ensure_interaction_base(settings) -> None:
+    """Falha no boot, em produção, se a base de interações não estiver disponível.
+
+    A base chega ao container pela imagem (COPY) ou pelo bind mount ./data. Sem
+    ela o worker ficava "healthy" e toda análise dependia só das regras curadas.
+    """
+    from ..services.drug_interactions import get_interaction_service
+
+    service = get_interaction_service()
+    if service.interaction_base_available():
+        return
+    message = f"Base de interações ausente ou vazia: {service.db_path}"
+    if getattr(settings, "is_production", False):
+        logger.critical("%s — worker não inicia em produção sem ela", message)
+        raise SystemExit(1)
+    logger.warning("%s — análises exigirão revisão humana", message)
+
+
 async def main() -> None:
     from ..config import settings
     from ..utils.error_tracking import setup_error_tracking
+    from ..utils.logging_config import setup_logging
 
+    # Sem isto o processo não tinha handlers: INFO era descartado e WARNING+
+    # saía cru pelo logging.lastResort, SEM o filtro de redação de PHI — e é
+    # neste processo que todo o pipeline clínico roda.
+    setup_logging(log_level=settings.log_level, log_file=None)
     setup_error_tracking(settings)
+
+    _ensure_interaction_base(settings)
 
     poll_interval = float(os.getenv("MEDSAFE_WORKER_POLL_INTERVAL", "1.0"))
     idle_sleep = max(0.2, min(poll_interval, 10.0))
@@ -451,7 +538,18 @@ async def main() -> None:
         drain_timeout,
     )
 
-    await _run_loop(claim_job, shutdown_event, idle_sleep, drain_timeout)
+    await _run_loop(
+        claim_job,
+        shutdown_event,
+        idle_sleep,
+        drain_timeout,
+        recover_stale=_recover_stale_jobs,
+        stale_sweep_interval=float(
+            os.getenv(
+                "MEDSAFE_WORKER_STALE_SWEEP_SECONDS", str(DEFAULT_STALE_SWEEP_SECONDS)
+            )
+        ),
+    )
 
 
 if __name__ == "__main__":

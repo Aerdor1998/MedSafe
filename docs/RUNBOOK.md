@@ -38,8 +38,20 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'   # gere cada secr
 ```
 
 Preencha no `.env`: `SECRET_KEY`, `JWT_SECRET`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`,
-`ADMIN_INITIAL_PASSWORD`, `GRAFANA_PASSWORD`, `PGADMIN_PASSWORD`, `ALLOWED_ORIGINS`,
-`ALLOWED_HOSTS`.
+`ADMIN_INITIAL_PASSWORD`, `GRAFANA_PASSWORD`, `ALLOWED_ORIGINS`, `ALLOWED_HOSTS`.
+`PGADMIN_PASSWORD` só é necessário se você for usar o profile `debug`.
+
+`POSTGRES_PASSWORD` e `REDIS_PASSWORD` entram crus em URLs de conexão: use apenas
+letras, dígitos, `.`, `_`, `~` e `-` (o `token_urlsafe` acima já gera assim). O
+preflight recusa caracteres reservados.
+
+> **Projeto Compose.** O stack de produção usa o projeto `medsafe` (nome do diretório
+> do checkout); o de desenvolvimento (`docker-compose.yml`) usa `medsafe-dev`, com
+> volumes próprios. Antes os dois compartilhavam projeto e volume, e `make db-reset`
+> apagava o banco de produção. Confira com `docker compose ls` e `docker volume ls`
+> que o volume em uso é `medsafe_postgres_data`. Se o seu checkout de produção estiver
+> num diretório com outro nome, fixe `COMPOSE_PROJECT_NAME` no `.env` para o nome do
+> projeto que já contém os dados — nunca rode `down -v` em produção.
 
 Crie também a credencial de scrape; ela não fica no `.env` nem no Git:
 
@@ -47,8 +59,16 @@ Crie também a credencial de scrape; ela não fica no `.env` nem no Git:
 mkdir -p secrets/prometheus
 python3 -c 'import secrets; print(secrets.token_urlsafe(48))' \
   > secrets/prometheus/metrics_auth_token
-chmod 600 secrets/prometheus/metrics_auth_token
+# Dono = uid 1000 (API), grupo = gid 65534 (Prometheus roda como nobody).
+sudo chown 1000:65534 secrets/prometheus/metrics_auth_token
+chmod 640 secrets/prometheus/metrics_auth_token
 ```
+
+> **Não use `chmod 600` aqui.** O arquivo é montado por bind mount e mantém dono e modo
+> do host: com `600` o Prometheus (uid 65534) não consegue lê-lo, o scrape da API
+> falha e os healthchecks continuam verdes. O preflight verifica a legibilidade.
+> Confira depois de subir:
+> `docker compose -f docker-compose.prod.yml exec prometheus cat /run/secrets/metrics_auth_token >/dev/null && echo ok`
 
 **`ALLOWED_HOSTS` é obrigatório e o compose recusa subir sem ele.** Motivo: o
 `TrustedHostMiddleware` compara o header `Host`; se o hostname público não estiver na
@@ -56,9 +76,13 @@ lista, *toda* requisição vinda do túnel volta `400 Invalid host header` — c
 containers de pé e "saudáveis". Inclua o host do túnel e o domínio final, por exemplo:
 
 ```
-ALLOWED_HOSTS=api.seudominio.com,localhost,127.0.0.1
+ALLOWED_HOSTS=api.seudominio.com
 ALLOWED_ORIGINS=https://app.seudominio.com
 ```
+
+Os nomes internos (`localhost`, `127.0.0.1`, `api`) são acrescentados pelo próprio
+compose ao serviço `api` — o healthcheck do container e o scrape do Prometheus
+(`api:9000`) dependem deles. Liste aqui só os hostnames públicos.
 
 Enquanto estiver em quick tunnel, `*.trycloudflare.com` funciona, mas é permissivo
 (aceita qualquer túnel do Cloudflare) — troque pelo hostname exato assim que houver
@@ -77,11 +101,28 @@ A stack usa o Ollama **nativo do WSL2**, não o container — o Docker local nã
 runtime nvidia. Os serviços `api`/`worker` já apontam para
 `http://host.docker.internal:11434`.
 
+O Ollama precisa escutar no endereço que os **containers** alcançam. Por padrão
+`ollama serve` escuta só em `127.0.0.1`, e `host.docker.internal` resolve para o
+gateway do Docker (`172.17.0.1`): o `curl localhost` do host funciona, mas api e worker
+recebem *connection refused* e toda análise cai no modo parcial.
+
 ```bash
-pgrep -a ollama || (nohup ollama serve > /tmp/ollama.log 2>&1 &)
-curl -fsS http://localhost:11434/api/tags | head -c 200   # deve listar os modelos
-ollama list | grep -E 'medgemma|qwen2.5vl'
+# Bind no gateway do Docker — NÃO use 0.0.0.0 (exporia um LLM sem autenticação na rede)
+pgrep -a ollama || (OLLAMA_HOST=172.17.0.1:11434 nohup ollama serve > /tmp/ollama.log 2>&1 &)
+curl -fsS http://172.17.0.1:11434/api/tags | head -c 200   # deve listar os modelos
+OLLAMA_HOST=172.17.0.1:11434 ollama list | grep -E 'medgemma|qwen2.5vl|qwen3-embedding'
+
+# Teste do ponto de vista do container (é este que importa):
+docker compose -f docker-compose.prod.yml exec api \
+  curl -fsS http://host.docker.internal:11434/api/tags | head -c 100
 ```
+
+São **três** modelos: `OLLAMA_LLM` (medgemma), `OLLAMA_VLM` (qwen2.5vl) e
+`EMBEDDING_MODEL` (qwen3-embedding:0.6b, usado pelo RAG).
+
+`nohup` não sobrevive a reboot: os containers voltam sozinhos (`restart:
+unless-stopped`) e o Ollama não. Em produção rode-o como serviço do systemd com
+`Environment=OLLAMA_HOST=172.17.0.1:11434` e `After=docker.service`.
 
 > Em 2026-07-25 o Ollama estava **fora do ar** enquanto `/healthz` respondia
 > `healthy` — toda análise clínica falharia em silêncio. Por isso `/healthz` agora
@@ -205,13 +246,14 @@ cd frontend
 vercel --prod
 ```
 
-A resolução da URL da API vive **em `frontend/index.html`** (bloco `API_URL`, ~linha
-1168): `localhost` → `http://localhost:9001`; qualquer outro host → string vazia, ou
-seja, mesma origem, dependendo do rewrite do `vercel.json`.
+A resolução da URL da API vive **em `frontend/index.html`** (bloco `API_URL`): mesma
+origem por padrão (stack de produção, nginx, Vercel com o rewrite do `vercel.json`).
+Só aponta para `http://localhost:9001` quando a página é servida em `localhost` por
+outro servidor de desenvolvimento (porta diferente de 9000/9001/80).
 
-> `frontend/js/app.js` e `frontend/js/medsafe-api.js` têm uma implementação paralela da
-> mesma lógica, mas **o `index.html` não carrega nenhum dos dois**. Editar esses
-> arquivos não tem efeito — o runbook anterior mandava editá-los, e não funcionava.
+> Os scripts legados `frontend/js/app.js`, `medsafe-api.js`, `three-visualization.js` e
+> `tailwind-config.js` foram removidos: o `index.html` não os carregava, mas eles eram
+> servidos publicamente, com `innerHTML` sem sanitização e fallback de risco "baixo".
 
 ---
 
@@ -282,7 +324,10 @@ exceto a si mesmo) e você o cria à mão, uma vez por máquina:
 ```bash
 mkdir -p secrets/alertmanager
 printf '%s' 'https://discord.com/api/webhooks/SEU/TOKEN' > secrets/alertmanager/discord_webhook_url
-chmod 600 secrets/alertmanager/discord_webhook_url
+# O Alertmanager roda como uid 65534: com dono do host + chmod 600 ele NÃO lê o
+# arquivo e nenhum alerta é entregue.
+sudo chown 65534:65534 secrets/alertmanager/discord_webhook_url
+sudo chmod 400 secrets/alertmanager/discord_webhook_url
 # se o stack já estava de pé:
 docker compose -f docker-compose.prod.yml restart alertmanager
 ```
@@ -290,8 +335,8 @@ docker compose -f docker-compose.prod.yml restart alertmanager
 **O stack NÃO deve subir sem esse arquivo.** Detalhe de comportamento: o Alertmanager
 só lê o `webhook_url_file` na hora de notificar (v0.33.1 `notify/discord/discord.go:144`),
 então sem o arquivo o processo sobe e a UI funciona — mas nenhum alerta é entregue.
-Por isso o healthcheck do container faz `test -s` no arquivo: secret ausente ou vazio
-= container **unhealthy** em `docker compose ps`. Se o arquivo faltar no primeiro
+Por isso o healthcheck do container faz `test -s` e `test -r` no arquivo: secret
+ausente, vazio ou ilegível para o uid do Alertmanager = container **unhealthy** em `docker compose ps`. Se o arquivo faltar no primeiro
 `up`, o Docker ainda cria um *diretório* no lugar do bind-mount — apague-o
 (`rm -rf secrets/alertmanager/discord_webhook_url`) antes de criar o arquivo correto.
 
@@ -354,13 +399,13 @@ docker compose -f docker-compose.prod.yml exec -T db \
   psql -U "$POSTGRES_USER" -d postgres -c 'CREATE DATABASE restore_drill;'
 
 # 2. restaura (sem gunzip — o arquivo é archive custom, ver aviso acima).
-#    A extensão pgvector precisa existir antes: o dump referencia o tipo `vector`.
-docker compose -f docker-compose.prod.yml exec -T db \
-  psql -U "$POSTGRES_USER" -d restore_drill -c 'CREATE EXTENSION IF NOT EXISTS vector;'
-docker compose -f docker-compose.prod.yml exec -T backup \
-  pg_restore -h db -U "$POSTGRES_USER" -d restore_drill \
-  --no-owner --no-privileges --clean --if-exists \
-  /backups/last/medsafe-latest.sql.gz
+#    O container `backup` tem POSTGRES_PASSWORD mas NÃO exporta PGPASSWORD: sem
+#    isso o pg_restore falha com "fe_sendauth: no password supplied".
+#    --exit-on-error: um erro interrompe em vez de deixar o banco pela metade.
+docker compose -f docker-compose.prod.yml exec -T backup sh -c \
+  'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -h "$POSTGRES_HOST" -U "$POSTGRES_USER" \
+   -d restore_drill --no-owner --no-privileges --exit-on-error \
+   /backups/last/medsafe-latest.sql.gz'
 
 # 3. confere que veio dado de verdade (não só schema vazio)
 docker compose -f docker-compose.prod.yml exec -T db \
@@ -377,6 +422,7 @@ Anote data e resultado aqui:
 | Data | Dump usado | Resultado |
 |---|---|---|
 | 2026-07-25 | primeiro dump gerado pelo serviço `backup` | ver seção "Histórico" no fim |
+| 2026-12-21 | dump manual (`/backup.sh`) em stack descartável, mesmas imagens (Postgres 15.4 / pgvector 0.5.1) | `pg_restore` exit 0; linhas e `alembic_version=009` conferidas. Ensaio de procedimento — **refaça com o dump real de produção** |
 
 ### Restore em produção (emergência)
 
@@ -384,13 +430,18 @@ Anote data e resultado aqui:
 e sabendo que vai sobrescrever:
 
 ```bash
+set -a; . ./.env; set +a            # POSTGRES_USER / POSTGRES_DB para os comandos abaixo
 docker compose -f docker-compose.prod.yml stop api worker retention-worker
-docker compose -f docker-compose.prod.yml exec -T backup \
-  pg_restore -h db -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-  --no-owner --no-privileges --clean --if-exists \
-  /backups/daily/<arquivo>.sql.gz
-docker compose -f docker-compose.prod.yml start api worker retention-worker
+docker compose -f docker-compose.prod.yml exec -T backup sh -c \
+  'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -h "$POSTGRES_HOST" -U "$POSTGRES_USER" \
+   -d "$POSTGRES_DB" --no-owner --no-privileges --clean --if-exists \
+   --single-transaction --exit-on-error /backups/daily/<arquivo>.sql.gz'
+# `up -d` (e não `start`): reexecuta o gate `migrate`. Um dump mais antigo que o
+# código deixaria o schema atrás da aplicação.
+docker compose -f docker-compose.prod.yml up -d
 ```
+
+`--single-transaction --exit-on-error`: ou o restore entra inteiro, ou nada muda.
 
 > `scripts/db-backup.sh` e `infra/scripts/backup.sh` são caminhos antigos e divergentes
 > (formato SQL puro, portas erradas, `/backups` hardcoded). O caminho canônico é o
@@ -461,8 +512,23 @@ O mesmo conjunto de verificações roda no CI em `.github/workflows/deploy.yml`
 ```bash
 git log --oneline -5
 git revert <sha-ruim>
-docker compose -f docker-compose.prod.yml up -d --build api worker
+docker compose -f docker-compose.prod.yml up -d --build
 ```
+
+Use `up -d --build` sem listar serviços: `api`, `worker`, `retention-worker` e
+`migrate` saem da mesma imagem e precisam voltar juntos.
+
+**Se o commit revertido trouxe uma migração**, o banco já está carimbado com uma
+revisão que o código antigo não conhece e o gate `migrate` falha (`Can't locate
+revision`). Antes do `git revert`, com a imagem atual ainda de pé:
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm migrate alembic downgrade <revisão-anterior>
+```
+
+Faça backup antes (`docker compose -f docker-compose.prod.yml exec backup /backup.sh`).
+A migração 009 tem downgrade; a 006 (usuários/auditoria) e a 001 apagam dados no
+downgrade — nesses casos restaure um backup em vez de fazer downgrade.
 
 O worker trata SIGTERM: ele termina a análise em voo antes de sair (até 300s), e o que
 não couber volta para `pending` em vez de ficar preso em `running`. O

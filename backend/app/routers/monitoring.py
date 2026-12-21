@@ -7,8 +7,9 @@ Basic monitoring endpoints. Use Prometheus /metrics for detailed metrics.
 import logging
 from datetime import datetime
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from ..auth.rbac import require_admin
 from ..utils.cache import clear_all_caches, get_cache_stats
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,9 @@ async def monitoring_health():
     }
 
 
-@router.get("/cache/stats")
+# SECURITY: operações de cache exigem admin. Antes eram anônimas e só ficavam
+# inacessíveis enquanto ENABLE_LEGACY_V1=false (flag vinda do .env).
+@router.get("/cache/stats", dependencies=[Depends(require_admin)])
 async def get_cache_statistics():
     """Get cache statistics"""
     try:
@@ -43,7 +46,7 @@ async def get_cache_statistics():
         }
 
 
-@router.post("/cache/clear")
+@router.post("/cache/clear", dependencies=[Depends(require_admin)])
 async def clear_caches():
     """Clear all caches"""
     try:

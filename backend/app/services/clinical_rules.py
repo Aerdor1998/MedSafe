@@ -531,9 +531,12 @@ RECOMMENDATION_TEMPLATES = {
         ],
     },
     "low": {
-        "header": "INTERACAO DE BAIXO RISCO",
+        # Sem "pode ser prescrito normalmente": o sistema informa o que encontrou
+        # nas bases consultadas; liberar a prescrição é ato do profissional.
+        "header": "BAIXO RISCO NAS BASES CONSULTADAS",
         "actions": [
-            "Pode ser prescrito normalmente",
+            "Nenhuma interacao ou contraindicacao relevante identificada",
+            "Decisao de prescricao permanece com o profissional responsavel",
         ],
         "monitoring": [
             "Acompanhamento de rotina",
@@ -759,7 +762,8 @@ class ClinicalRulesEngine:
                 )
 
         # Regra 3: Pediatria com contraindicação
-        if patient_context.age and patient_context.age < 12:
+        # "is not None": lactente com idade 0 é falsy e ficava fora da regra.
+        if patient_context.age is not None and patient_context.age < 12:
             pediatric_contra = POPULATION_DRUG_ALERTS[PopulationRisk.PEDIATRIC].get(
                 "contraindicated", []
             )
@@ -885,6 +889,48 @@ class ClinicalRulesEngine:
                 recommendations[key] = unique
 
         return recommendations
+
+
+_RECOMMENDATION_LIST_KEYS = (
+    "monitoring_required",
+    "laboratory_tests",
+    "patient_alerts",
+    "alternatives",
+    "follow_up",
+    "patient_counseling",
+)
+
+
+def pending_review_recommendations(
+    structured: Optional[Dict[str, Any]], partial: bool
+) -> Dict[str, Any]:
+    """Recomendações neutras para risco baixo que ainda exige revisão humana.
+
+    O template "low" diz "Pode ser prescrito normalmente". Isso contradiz um
+    resultado que está parcial (LLM/banco indisponível) ou aguardando revisão:
+    quem libera é o revisor, não o sistema. Mantém monitoramento e alertas já
+    gerados e troca apenas cabeçalho e ações imediatas.
+
+    Args:
+        structured: Recomendações estruturadas já geradas (ou None).
+        partial: True se a análise automática não rodou por completo.
+    """
+    result: Dict[str, Any] = dict(structured or {})
+    if partial:
+        result["header"] = "ANALISE INCOMPLETA - AGUARDA REVISAO HUMANA"
+        result["immediate_actions"] = [
+            "Nao prescrever com base apenas neste resultado",
+            "Analise automatica parcial: aguardar revisao de profissional habilitado",
+        ]
+    else:
+        result["header"] = "BAIXO RISCO APARENTE - AGUARDA REVISAO HUMANA"
+        result["immediate_actions"] = [
+            "Nenhuma interacao relevante identificada automaticamente",
+            "Aguardar revisao de profissional habilitado antes de prescrever",
+        ]
+    for key in _RECOMMENDATION_LIST_KEYS:
+        result.setdefault(key, [])
+    return result
 
 
 # Instância global

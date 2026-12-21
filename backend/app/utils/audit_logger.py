@@ -8,15 +8,73 @@ de segurança, compliance LGPD e monitoramento de atividades.
 import json
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, Optional
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import Request
 
+from .client_ip import get_client_ip
+
 logger = logging.getLogger("medsafe.audit")
+
+# Requisição corrente por contexto assíncrono. Antes ficava num atributo do
+# singleton: duas requisições concorrentes trocavam o IP/endpoint uma da outra
+# e, como ninguém chamava request_context(), o audit_logs gravava tudo NULL.
+_current_request: ContextVar[Optional[Request]] = ContextVar(
+    "medsafe_audit_request", default=None
+)
+
+
+def bind_audit_request(request: Optional[Request]):
+    """Associa a requisição ao contexto atual; devolve o token para reset."""
+    return _current_request.set(request)
+
+
+def reset_audit_request(token) -> None:
+    """Desfaz bind_audit_request."""
+    _current_request.reset(token)
+
+
+# Limites das colunas de audit_logs: valor maior derrubava o INSERT inteiro.
+_AUDIT_COLUMN_LIMITS = {
+    "event_type": 50,
+    "user_email": 255,
+    "user_role": 50,
+    "ip_address": 45,
+    "user_agent": 500,
+    "request_id": 36,
+    "endpoint": 255,
+    "http_method": 10,
+    "resource_type": 50,
+    "resource_id": 36,
+    "action": 50,
+    "error_message": 500,
+}
+
+
+def _fit_audit_columns(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Ajusta valores ao schema de audit_logs para o INSERT nunca ser rejeitado.
+
+    Um X-Request-ID de 128 chars (aceito pelo middleware) ou um e-mail longo
+    estourava o VARCHAR e a linha de auditoria era descartada em silêncio.
+    """
+    fitted = dict(entry)
+    for column, limit in _AUDIT_COLUMN_LIMITS.items():
+        value = fitted.get(column)
+        if isinstance(value, str) and len(value) > limit:
+            fitted[column] = value[:limit]
+    # user_id é UUID no banco; identidades não-UUID ("anonymous") viram NULL.
+    user_id = fitted.get("user_id")
+    if user_id is not None:
+        try:
+            fitted["user_id"] = str(UUID(str(user_id)))
+        except ValueError:
+            fitted["user_id"] = None
+    return fitted
 
 
 class AuditEventType(str, Enum):
@@ -103,7 +161,6 @@ class AuditLogger:
 
     def __init__(self):
         self._db_enabled = True
-        self._request_context: Optional[Request] = None
 
     def set_db_enabled(self, enabled: bool) -> None:
         """Habilita/desabilita persistência no banco."""
@@ -112,11 +169,11 @@ class AuditLogger:
     @contextmanager
     def request_context(self, request: Request):
         """Context manager para associar logs a uma requisição."""
-        self._request_context = request
+        token = bind_audit_request(request)
         try:
             yield
         finally:
-            self._request_context = None
+            reset_audit_request(token)
 
     def _get_request_info(self) -> Dict[str, Any]:
         """Extrai informações da requisição atual."""
@@ -128,30 +185,19 @@ class AuditLogger:
             "http_method": None,
         }
 
-        if self._request_context:
-            info["request_id"] = getattr(
-                self._request_context.state, "request_id", None
-            )
-            info["ip_address"] = self._get_client_ip(self._request_context)
-            info["user_agent"] = self._request_context.headers.get("user-agent", "")[
-                :500
-            ]
-            info["endpoint"] = str(self._request_context.url.path)
-            info["http_method"] = self._request_context.method
+        request = _current_request.get()
+        if request is not None:
+            info["request_id"] = getattr(request.state, "request_id", None)
+            info["ip_address"] = self._get_client_ip(request)
+            info["user_agent"] = request.headers.get("user-agent", "")[:500]
+            info["endpoint"] = str(request.url.path)
+            info["http_method"] = request.method
 
         return info
 
     def _get_client_ip(self, request: Request) -> str:
-        """Extrai IP do cliente, considerando proxies."""
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-
-        real_ip = request.headers.get("x-real-ip")
-        if real_ip:
-            return real_ip
-
-        return request.client.host if request.client else "unknown"
+        """IP do cliente; cabeçalhos de proxy só com TRUST_PROXY_HEADERS=true."""
+        return get_client_ip(request)
 
     def _serialize_details(self, details: Any) -> Optional[str]:
         """Serializa detalhes para JSON."""
@@ -306,6 +352,7 @@ class AuditLogger:
             from ..db.database import get_db_context
             from ..db.user_models import AuditLog
 
+            log_entry = _fit_audit_columns(log_entry)
             with get_db_context() as db:
                 audit_log = AuditLog(
                     event_type=log_entry["event_type"],

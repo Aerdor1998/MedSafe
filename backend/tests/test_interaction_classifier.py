@@ -239,16 +239,20 @@ class TestInteractionClassifierAgent:
             "benéf" in result.reasoning.lower() or "reduz" in result.reasoning.lower()
         )
 
-    def test_classify_unknown_interaction_as_low_with_low_confidence(self, classifier):
+    def test_classify_unknown_interaction_is_never_low(self, classifier):
         """
-        Testar interação desconhecida como LOW com baixa confiança
+        Fail-safe: descrição sem padrão reconhecido NÃO é "baixo risco".
+
+        O sistema não tem como afirmar baixo impacto clínico de uma interação
+        que não soube classificar; devolve MODERADA com confiança baixa.
         """
         description = "Some generic interaction with no specific pattern."
         result = classifier.classify_interaction(description, "Drug1", "Drug2")
 
-        assert result.severity == SeverityLevel.LOW
+        assert result.severity == SeverityLevel.MEDIUM
         assert result.confidence < 0.70  # Confiança baixa
         assert len(result.matched_patterns) == 0
+        assert result.clinical_category == "Não classificada"
 
     # === TESTES DE REFLECTION PATTERN ===
 
@@ -332,7 +336,7 @@ class TestInteractionClassifierAgent:
         """
         result = classifier.classify_interaction("", "Drug1", "Drug2")
 
-        assert result.severity == SeverityLevel.LOW
+        assert result.severity == SeverityLevel.MEDIUM  # fail-safe, nunca LOW
         assert result.confidence < 0.70
 
     def test_handle_case_insensitivity(self, classifier):
@@ -471,3 +475,152 @@ class TestClassifierPerformance:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+class TestDangerousTemplatesAreNeverLow:
+    """Modelos de descrição do CSV com dano conhecido (auditoria 2026-12).
+
+    Todos caíam no fallback LOW por não casarem com nenhum regex.
+    """
+
+    @pytest.fixture
+    def classifier(self):
+        return get_classifier_agent()
+
+    @pytest.mark.parametrize(
+        "description,expected",
+        [
+            (
+                "Morphine may increase the respiratory depressant activities of Diazepam.",
+                SeverityLevel.CRITICAL,
+            ),
+            (
+                "Diazepam may increase the central nervous system depressant "
+                "(CNS depressant) activities of Morphine.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Linezolid may increase the serotonergic activities of Sertraline.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Spironolactone may increase the hyperkalemic activities of Enalapril.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Hydrochlorothiazide may decrease the excretion rate of Lithium "
+                "which could result in a higher serum level.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Gemfibrozil may increase the myopathic rhabdomyolysis activities "
+                "of Simvastatin.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Acetylsalicylic acid may increase the antiplatelet activities of "
+                "Sertraline.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Carbamazepine may increase the myelosuppressive activities of "
+                "Clozapine.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Amiodarone may increase the arrhythmogenic activities of Digoxin.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "The risk or severity of hypotension can be increased when "
+                "Sildenafil is combined with Doxazosin.",
+                SeverityLevel.HIGH,
+            ),
+            (
+                "Insulin may increase the hypoglycemic activities of Glibenclamide.",
+                SeverityLevel.MEDIUM,
+            ),
+            (
+                "Furosemide may increase the hypokalemic activities of Prednisone.",
+                SeverityLevel.MEDIUM,
+            ),
+        ],
+    )
+    def test_known_harm_templates(self, classifier, description, expected):
+        assert (
+            classifier.classify_interaction(description, "A", "B").severity == expected
+        )
+
+    @pytest.mark.parametrize(
+        "description,expected",
+        [
+            # "antihypertensive" casava com o padrão de CRISE hipertensiva
+            (
+                "Methylphenidate may decrease the antihypertensive activities of "
+                "Enalapril.",
+                SeverityLevel.MEDIUM,
+            ),
+            (
+                "Sildenafil may increase the antihypertensive activities of "
+                "Hydrochlorothiazide.",
+                SeverityLevel.HIGH,
+            ),
+            # o padrão legítimo de crise hipertensiva continua crítico
+            (
+                "Phenelzine may increase the hypertensive activities of Ephedrine.",
+                SeverityLevel.CRITICAL,
+            ),
+        ],
+    )
+    def test_antihypertensive_is_not_hypertensive_crisis(
+        self, classifier, description, expected
+    ):
+        assert (
+            classifier.classify_interaction(description, "A", "B").severity == expected
+        )
+
+
+class TestWholeDatasetHasNoSilentLow:
+    """Gate sobre a base real: só modelos explicitamente benignos podem ser LOW."""
+
+    BENIGN_TEMPLATES = {
+        "{A} may decrease the cardiotoxic activities of {B}.",
+        "{A} may decrease the hepatotoxic activities of {B}.",
+        "{A} may decrease the nephrotoxic activities of {B}.",
+        "{A} may decrease the neurotoxic activities of {B}.",
+        "The therapeutic efficacy of {B} can be increased when used in "
+        "combination with {A}.",
+    }
+
+    def test_every_csv_template_classified_low_is_allowlisted(self):
+        import csv
+        from pathlib import Path
+
+        csv_path = (
+            Path(__file__).resolve().parents[2] / "data" / "db_drug_interactions.csv"
+        )
+        if not csv_path.exists():
+            pytest.skip("data/db_drug_interactions.csv ausente")
+
+        classifier = get_classifier_agent()
+        examples = {}
+        with csv_path.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                drug1, drug2 = row["Drug 1"], row["Drug 2"]
+                description = row["Interaction Description"]
+                template = description.replace(drug1, "{A}").replace(drug2, "{B}")
+                examples.setdefault(template, (description, drug1, drug2))
+
+        low_templates = {
+            template
+            for template, (description, drug1, drug2) in examples.items()
+            if "{A}" in template
+            and "{B}" in template
+            and classifier.classify_interaction(description, drug1, drug2).severity
+            == SeverityLevel.LOW
+        }
+
+        assert low_templates <= self.BENIGN_TEMPLATES, (
+            "Modelos classificados como LOW sem estar na lista de benignos: "
+            f"{sorted(low_templates - self.BENIGN_TEMPLATES)}"
+        )

@@ -10,12 +10,13 @@ SKILLS: @api-design-principles, @backend-dev-guidelines
 
 import logging
 import os
-from ipaddress import ip_address
 
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+
+from ..utils.client_ip import get_client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -82,32 +83,9 @@ def get_rate_limit_key(request: Request) -> str:
                 # Invalid/expired token -> fall back to IP-based limiting
                 pass
 
-    # Honor proxy headers only when the deployment opts in. Otherwise any
-    # client could rotate X-Forwarded-For values and bypass rate limiting.
-    trust_proxy_headers = os.getenv("TRUST_PROXY_HEADERS", "false").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    candidates = []
-    if trust_proxy_headers:
-        candidates.extend(
-            [
-                request.headers.get("CF-Connecting-IP"),
-                (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip(),
-            ]
-        )
-    candidates.append(request.client.host if request.client else None)
-
-    ip = "unknown"
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            ip = str(ip_address(candidate))
-            break
-        except ValueError:
-            continue
+    # Proxy headers só valem quando o deploy opta por isso (TRUST_PROXY_HEADERS);
+    # senão qualquer cliente rotacionaria X-Forwarded-For para furar o limite.
+    ip = get_client_ip(request)
 
     return f"ip:{ip}"
 

@@ -71,7 +71,7 @@ RUN groupadd -r medsafe --gid=1000 \
 # WORKING DIRECTORY
 # =============================================================================
 WORKDIR /app
-ENV PYTHONPATH=/app:$PYTHONPATH
+ENV PYTHONPATH=/app
 
 # =============================================================================
 # PYTHON DEPENDENCIES
@@ -91,6 +91,9 @@ COPY --chown=medsafe:medsafe frontend/ ./frontend/
 COPY --chown=medsafe:medsafe static/ ./static/
 COPY --chown=medsafe:medsafe alembic/ ./alembic/
 COPY --chown=medsafe:medsafe alembic.ini ./
+# Base de interações medicamentosas (ver .dockerignore). O bind mount ./data do
+# compose, quando presente, sobrepõe este diretório.
+COPY --chown=medsafe:medsafe data/db_drug_interactions.csv ./data/db_drug_interactions.csv
 
 # Create necessary directories
 RUN mkdir -p logs data static/uploads \

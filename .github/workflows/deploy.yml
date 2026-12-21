@@ -21,6 +21,9 @@ name: Smoke Test (pós-deploy)
 # todo dia às 09:07 por "não configurado" só ensina a ignorar o CI). A execução
 # manual sempre roda e falha alto se nenhuma URL for informada.
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -40,8 +43,11 @@ jobs:
     steps:
       - name: Resolve URL alvo
         id: target
+        # Via env (nunca interpolado direto no shell): o input é texto livre.
+        env:
+          TARGET_URL: ${{ inputs.target_url || vars.MEDSAFE_PUBLIC_URL }}
         run: |
-          URL="${{ inputs.target_url || vars.MEDSAFE_PUBLIC_URL }}"
+          URL="$TARGET_URL"
           if [ -z "$URL" ]; then
             echo "::error::Nenhuma URL configurada. Defina a variável de repositório MEDSAFE_PUBLIC_URL ou passe target_url."
             exit 1

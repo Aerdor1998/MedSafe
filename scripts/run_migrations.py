@@ -50,7 +50,9 @@ logger = logging.getLogger(__name__)
 def get_alembic_config() -> Config:
     """Get Alembic configuration"""
     alembic_cfg = Config("alembic.ini")
-    alembic_cfg.set_main_option("sqlalchemy.url", settings.database_url_safe)
+    alembic_cfg.set_main_option(
+        "sqlalchemy.url", settings.database_url_safe.replace("%", "%%")
+    )
     return alembic_cfg
 
 

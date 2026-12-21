@@ -48,7 +48,7 @@ def test_patient_data():
     return {
         "age": 45,
         "weight": 70.0,
-        "gender": "masculino",
+        "sex": "M",
         "conditions": ["hipertensão", "diabetes tipo 2"],
         "allergies": ["penicilina"],
         "current_medications": ["metformina", "losartana"],

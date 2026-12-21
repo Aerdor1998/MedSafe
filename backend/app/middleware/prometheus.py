@@ -22,6 +22,7 @@ from prometheus_client import (
     Info,
     generate_latest,
 )
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from ..config import settings
@@ -228,6 +229,18 @@ medsafe_analysis_jobs_running = Gauge(
     registry=registry,
 )
 
+medsafe_analysis_oldest_pending_seconds = Gauge(
+    "medsafe_analysis_oldest_pending_seconds",
+    "Age in seconds of the oldest pending analysis job (0 when the queue is empty)",
+    registry=registry,
+)
+
+medsafe_analysis_jobs_failed_current = Gauge(
+    "medsafe_analysis_jobs_failed_current",
+    "Number of analysis jobs currently in failed state",
+    registry=registry,
+)
+
 medsafe_analysis_jobs_completed_total = Counter(
     "medsafe_analysis_jobs_completed_total",
     "Total number of completed analysis jobs",
@@ -305,6 +318,23 @@ medsafe_db_pool_active = Gauge(
 # ============================================================================
 
 
+ALL_ENDPOINTS_LABEL = "all"
+UNMATCHED_LABEL = "unmatched"
+STATIC_LABEL = "static"
+
+
+def _route_label(request: Request) -> str:
+    """Rótulo de baixa cardinalidade para a requisição já roteada."""
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None)
+    if isinstance(route_path, str) and route_path.startswith("/"):
+        return route_path
+    if route is not None or request.scope.get("endpoint") is not None:
+        # Mount de arquivos estáticos (frontend/"/static"): path "" no template
+        return STATIC_LABEL
+    return UNMATCHED_LABEL
+
+
 class PrometheusMiddleware(BaseHTTPMiddleware):
     """
     FastAPI middleware to collect Prometheus metrics
@@ -322,24 +352,29 @@ class PrometheusMiddleware(BaseHTTPMiddleware):
 
         start_time = time.time()
         method = request.method
-        # Avoid unbounded label cardinality (e.g. /status/{session_id})
-        # Prefer the route template when available.
-        route = request.scope.get("route")
-        path = getattr(route, "path", None) or request.url.path
 
-        # In-flight tracking
-        http_requests_in_progress.labels(endpoint=path).inc()
+        # In-flight: rótulo constante. O template da rota só existe DEPOIS do
+        # roteamento, então antes de call_next não há rótulo de baixa
+        # cardinalidade disponível.
+        http_requests_in_progress.labels(endpoint=ALL_ENDPOINTS_LABEL).inc()
 
         # Process request
+        status = 500
         try:
             response = await call_next(request)
             status = response.status_code
         except Exception as e:
-            logger.error(f"Request failed: {e}")
-            status = 500
+            logger.error("Request failed: %s", type(e).__name__)
             raise
         finally:
-            http_requests_in_progress.labels(endpoint=path).dec()
+            http_requests_in_progress.labels(endpoint=ALL_ENDPOINTS_LABEL).dec()
+
+            # Rótulo = TEMPLATE da rota, lido após o roteamento. Antes era lido
+            # antes de call_next (sempre None) e caía no path cru: cada
+            # /status/<uuid> e cada URL inexistente criava séries permanentes —
+            # exaustão de memória por requisições anônimas e ids de sessão
+            # expostos em /metrics.
+            path = _route_label(request)
 
             # Calculate duration
             duration = time.time() - start_time
@@ -376,9 +411,62 @@ class PrometheusMiddleware(BaseHTTPMiddleware):
 # ============================================================================
 
 
+_RISK_LEVELS = ("critical", "high", "medium", "low", "unknown")
+
+
 def update_metrics():
-    """Update basic metrics before export"""
-    # Health status defaults to healthy
+    """Atualiza os gauges de fila a partir do banco antes de exportar.
+
+    Antes os gauges de jobs/HITL eram declarados e nunca atualizados, e
+    ``medsafe_health_status`` era fixado em 0 ("saudável") a cada scrape: um
+    worker parado deixava a fila crescer sem nenhum sinal nos dashboards/alertas.
+    """
+    from sqlalchemy import text
+
+    from ..db.database import get_db_context
+
+    try:
+        with get_db_context() as db:
+            counts = {
+                row[0]: int(row[1])
+                for row in db.execute(
+                    text("SELECT status, count(*) FROM analysis_jobs GROUP BY status")
+                )
+            }
+            oldest = db.execute(
+                text(
+                    "SELECT EXTRACT(EPOCH FROM (now() - min(created_at))) "
+                    "FROM analysis_jobs WHERE status = 'pending'"
+                )
+            ).scalar()
+            by_risk = {
+                str(row[0] or "unknown").lower(): int(row[1])
+                for row in db.execute(
+                    text(
+                        "SELECT state->>'risk_level', count(*) FROM analysis_jobs "
+                        "WHERE status = 'awaiting_review' GROUP BY 1"
+                    )
+                )
+            }
+    except Exception as exc:
+        # Banco inacessível = API não operacional: sinaliza em vez de mentir.
+        logger.error("Metrics refresh failed: %s", type(exc).__name__)
+        medsafe_health_status.set(2)
+        return
+
+    awaiting = counts.get("awaiting_review", 0)
+    medsafe_analysis_jobs_pending.set(counts.get("pending", 0))
+    medsafe_analysis_jobs_running.set(counts.get("running", 0))
+    medsafe_analysis_jobs_failed_current.set(counts.get("failed", 0))
+    medsafe_analysis_oldest_pending_seconds.set(float(oldest or 0.0))
+    medsafe_hitl_queue_size.set(awaiting)
+    medsafe_hitl_pending_reviews.set(awaiting)
+    for level in _RISK_LEVELS:
+        medsafe_hitl_pending_by_risk.labels(risk_level=level).set(
+            sum(n for risk, n in by_risk.items() if risk == level)
+            if level != "unknown"
+            else sum(n for risk, n in by_risk.items() if risk not in _RISK_LEVELS[:4])
+        )
     medsafe_health_status.set(0)
 
 
@@ -428,8 +516,8 @@ async def metrics_endpoint(request: Request):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-    # Update metrics before export
-    update_metrics()
+    # Update metrics before export (consulta síncrona: fora do event loop)
+    await run_in_threadpool(update_metrics)
 
     # Generate Prometheus format
     metrics_output = generate_latest(registry)

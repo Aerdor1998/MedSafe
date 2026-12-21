@@ -323,3 +323,71 @@ class TestOllamaConfiguration:
         ):
             s = Settings()
             assert s.ollama_base_url == "http://localhost:11434/v1"
+
+
+class TestProductionAccessAndUrlHardening:
+    """Regressões: acesso anônimo em produção e credenciais na URL do banco."""
+
+    _BASE_ENV = {
+        "SECRET_KEY": "q7Jm2vX9sLr4Tn8Yp3Wc6Zb1Kd5Hf0GaUeRiOo-PlMn",
+        "JWT_SECRET": "Zt4Nc8Bv1Mx7Qw3Er6Ty9Ui2Op5As0DfGhJkLzXcVbN",
+        "POSTGRES_PASSWORD": "Xk29fLq8Zr71TnWb4YpCm6Vd",
+        "ALLOWED_HOSTS": "medsafe.example.org",
+        "ALLOWED_ORIGINS": "https://medsafe.example.org",
+        "DEBUG": "false",
+    }
+
+    def test_anonymous_analysis_is_refused_in_production(self):
+        from backend.app.config import Settings
+
+        env = {
+            **self._BASE_ENV,
+            "ENVIRONMENT": "production",
+            "ALLOW_ANONYMOUS_ANALYSIS": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with pytest.raises(ValueError, match="ALLOW_ANONYMOUS_ANALYSIS"):
+                Settings()
+
+    def test_production_boots_with_anonymous_analysis_disabled(self):
+        from backend.app.config import Settings
+
+        env = {
+            **self._BASE_ENV,
+            "ENVIRONMENT": "production",
+            "ALLOW_ANONYMOUS_ANALYSIS": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            assert Settings().allow_anonymous_analysis is False
+
+    def test_anonymous_analysis_still_allowed_outside_production(self):
+        from backend.app.config import Settings
+
+        env = {
+            **self._BASE_ENV,
+            "ENVIRONMENT": "development",
+            "ALLOW_ANONYMOUS_ANALYSIS": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            assert Settings().allow_anonymous_analysis is True
+
+    def test_database_url_percent_encodes_credentials(self):
+        from sqlalchemy.engine import make_url
+
+        from backend.app.config import Settings
+
+        env = {
+            **self._BASE_ENV,
+            "POSTGRES_USER": "med safe",
+            "POSTGRES_PASSWORD": "p@ss/w:rd#1%x",
+            "POSTGRES_HOST": "db",
+            "POSTGRES_DB": "medsafe",
+            "DEBUG": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            url = make_url(Settings().database_url_safe)
+
+        assert url.username == "med safe"
+        assert url.password == "p@ss/w:rd#1%x"
+        assert url.host == "db"
+        assert url.database == "medsafe"

@@ -103,3 +103,79 @@ def test_login_password_comparison_decides_outcome(client):
     assert wrong.status_code == 401
     assert right.status_code == 200
     assert right.json().get("access_token")
+
+
+def _login_with_user(client, user, password="qualquer-senha-123"):
+    with patch("backend.app.routers.auth.get_db_context") as mock_ctx:
+        db = mock_ctx.return_value.__enter__.return_value
+        db.query.return_value.filter.return_value.first.return_value = user
+        return client.post(
+            "/api/v2/auth/login",
+            json={"email": "alguem@medsafe.local", "password": password},
+        )
+
+
+def test_login_failures_are_indistinguishable(client):
+    """Sem enumeração: inexistente, senha errada e conta bloqueada respondem igual.
+
+    Antes a conta bloqueada devolvia 403 antes de checar a senha.
+    """
+    from datetime import datetime, timedelta
+
+    from backend.app.auth.rbac import UserRole
+    from backend.app.db.user_models import User
+
+    def make_user(**extra):
+        return User(
+            id=1,
+            email="alguem@medsafe.local",
+            password_hash=User.hash_password("senha-correta-sensor-123"),
+            role=UserRole.PHYSICIAN,
+            is_active=True,
+            failed_login_attempts=0,
+            **extra,
+        )
+
+    unknown = _login_with_user(client, None)
+    wrong = _login_with_user(client, make_user())
+    locked = _login_with_user(
+        client,
+        make_user(locked_until=datetime.utcnow() + timedelta(minutes=5)),
+        password="senha-correta-sensor-123",  # nem a senha certa muda a resposta
+    )
+
+    assert unknown.status_code == wrong.status_code == locked.status_code == 401
+    assert unknown.json() == wrong.json() == locked.json()
+
+
+def test_login_rejects_oversized_or_empty_credentials(client):
+    too_long = client.post(
+        "/api/v2/auth/login",
+        json={"email": "a@medsafe.local", "password": "x" * 257},
+    )
+    empty = client.post(
+        "/api/v2/auth/login", json={"email": "a@medsafe.local", "password": ""}
+    )
+
+    assert too_long.status_code == 422
+    assert empty.status_code == 422
+
+
+def test_login_hash_backend_error_is_a_plain_401(client):
+    """Erro do backend de hash (ex.: NUL na senha) não vira HTTP 500."""
+    from unittest.mock import MagicMock
+
+    from backend.app.auth.rbac import UserRole
+    from backend.app.db.user_models import User
+
+    user = User(
+        id=1,
+        email="alguem@medsafe.local",
+        password_hash="hash-invalido",
+        role=UserRole.PHYSICIAN,
+        is_active=True,
+        failed_login_attempts=0,
+    )
+    user.verify_password = MagicMock(side_effect=ValueError("NUL byte"))
+
+    assert _login_with_user(client, user, password="abc\x00def").status_code == 401

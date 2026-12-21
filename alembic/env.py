@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from backend.app.config import settings
 from backend.app.db.database import Base
 from backend.app.db.models import Triage, Report, Document, Embedding, IngestJob, AnalysisJob, HITLReview, DrugInteraction
+# user_models registra users/user_sessions/audit_logs no MESMO metadata. Sem este
+# import, `alembic revision --autogenerate` propunha DROP TABLE dessas tabelas.
+from backend.app.db import user_models  # noqa: F401
 
 # this is the Alembic Config object
 config = context.config
@@ -29,10 +32,24 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Override sqlalchemy.url with our settings
-config.set_main_option("sqlalchemy.url", settings.database_url_safe)
+config.set_main_option(
+    "sqlalchemy.url", settings.database_url_safe.replace("%", "%%")
+)
 
 # Add your model's MetaData object here for 'autogenerate' support
 target_metadata = Base.metadata
+
+# Tabelas criadas em runtime por bibliotecas (LangChain PGVector, checkpoints do
+# LangGraph) não pertencem ao metadata dos modelos: o autogenerate não pode
+# propor removê-las.
+_UNMANAGED_TABLE_PREFIXES = ("langchain_pg_", "checkpoint")
+
+
+def include_object(obj, name, type_, reflected, compare_to):
+    """Ignora tabelas não gerenciadas pelo Alembic no autogenerate."""
+    if type_ == "table" and reflected and compare_to is None:
+        return not str(name).startswith(_UNMANAGED_TABLE_PREFIXES)
+    return True
 
 
 def run_migrations_offline() -> None:
@@ -55,6 +72,7 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
         compare_server_default=True,
+        include_object=include_object,
     )
 
     with context.begin_transaction():
@@ -80,6 +98,7 @@ def run_migrations_online() -> None:
             target_metadata=target_metadata,
             compare_type=True,
             compare_server_default=True,
+            include_object=include_object,
         )
 
         with context.begin_transaction():

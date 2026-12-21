@@ -210,6 +210,7 @@ class TestJWTRevocation:
                 "redis://:s3cret@redis-host:6390/2",
                 decode_responses=True,
                 socket_connect_timeout=2,
+                socket_timeout=2,
             )
             mock_client.ping.assert_awaited()
 

@@ -35,7 +35,9 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-medsafe}"]
+      # -h 127.0.0.1: pelo socket o pg_isready já responde durante o init do
+      # primeiro boot (servidor temporário), e o migrate podia correr contra ele.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-medsafe} -d ${POSTGRES_DB:-medsafe}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -50,6 +52,9 @@ services:
     logging: *default-logging
     # SECURITY: Password MUST be set via .env - no default allowed in production
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    environment:
+      # Usado apenas pelo healthcheck autenticado abaixo.
+      - REDISCLI_AUTH=${REDIS_PASSWORD}
     volumes:
       - redis_data:/data
     # FIX: avoid binding host port 6379 (often already used).
@@ -59,7 +64,9 @@ services:
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      # Autenticado (REDISCLI_AUTH) e verificando a resposta: sem senha o
+      # redis-cli devolvia NOAUTH com exit 0 e o Redis parecia sempre saudável.
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -75,6 +82,10 @@ services:
       dockerfile: Dockerfile
     container_name: medsafe_migrate
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: ["alembic", "upgrade", "head"]
     environment:
       - ENVIRONMENT=production
@@ -140,6 +151,10 @@ services:
       dockerfile: Dockerfile
     container_name: medsafe_api
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     # host-gateway → IP do docker0 (172.17.0.1), onde o Ollama nativo do host escuta
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -169,7 +184,11 @@ services:
       # fazia o middleware devolver 400 Invalid host header em TODA requisição vinda do
       # túnel ou do domínio real — uma falha que só aparecia em produção, com o serviço
       # de pé e "saudável". Melhor não subir do que subir quebrado.
-      - ALLOWED_HOSTS=${ALLOWED_HOSTS:?ALLOWED_HOSTS must list the public hostname(s), e.g. api.seudominio.com}
+      # Os três nomes INTERNOS são acrescentados aqui e não dependem do .env:
+      # o healthcheck do container usa "localhost" e o Prometheus raspa "api:9000".
+      # Com só o domínio público (como no env.prod.example) os dois recebiam
+      # 400 Invalid host header — api "unhealthy" para sempre e métricas cegas.
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:?ALLOWED_HOSTS must list the public hostname(s), e.g. api.seudominio.com},localhost,127.0.0.1,api
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ENABLE_METRICS=true
       - METRICS_AUTH_TOKEN_FILE=/run/secrets/metrics_auth_token
@@ -182,7 +201,10 @@ services:
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0.0}
       # Feature flags
-      - ENABLE_LEGACY_V1=${ENABLE_LEGACY_V1:-false}
+      # SECURITY: fixo em false, NÃO interpolado do .env (mesma classe de vazamento
+      # de config de dev já corrigida em ALLOW_ANONYMOUS_ANALYSIS): true reabriria
+      # as rotas /api/v1/*.
+      - ENABLE_LEGACY_V1=false
       - LEGACY_V1_SUNSET_DATE=${LEGACY_V1_SUNSET_DATE:-2025-03-01}
       # SECURITY: hardcoded false, NÃO interpolado do .env.
       #
@@ -193,8 +215,15 @@ services:
       # conteúdo do .env. Desligado em produção confirmado pelo dono em 2026-07-25;
       # conforme CLAUDE.md, só volte a true com autorização explícita.
       - ALLOW_ANONYMOUS_ANALYSIS=false
-      # HITL (LangGraph human-in-the-loop; resume cross-process via PostgresSaver)
+      # HITL (LangGraph human-in-the-loop; estado persistido em analysis_jobs)
       - MEDSAFE_ENABLE_HITL=${MEDSAFE_ENABLE_HITL:-true}
+      # Ajustes do env.prod.example que antes NÃO chegavam ao container (a lista
+      # é explícita e o .env não entra na imagem): mudar no .env não tinha efeito.
+      - JWT_EXPIRE_MINUTES=${JWT_EXPIRE_MINUTES:-30}
+      - JWT_REFRESH_EXPIRE_DAYS=${JWT_REFRESH_EXPIRE_DAYS:-7}
+      - MAX_UPLOAD_SIZE=${MAX_UPLOAD_SIZE:-10485760}
+      - ALLOWED_EXTENSIONS=${ALLOWED_EXTENSIONS:-jpg,jpeg,png,pdf}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-qwen3-embedding:0.6b}
       # CSP estrito (nonces, sem 'unsafe-inline'): lido em middleware/security.py:42.
       # Default false = o default seguro do próprio código; ver env.prod.example.
       - CSP_STRICT_MODE=${CSP_STRICT_MODE:-false}
@@ -251,6 +280,10 @@ services:
       dockerfile: Dockerfile
     container_name: medsafe_worker
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     # host-gateway → IP do docker0 (172.17.0.1), onde o Ollama nativo do host escuta
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -276,11 +309,14 @@ services:
       - JWT_SECRET=${JWT_SECRET}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ENABLE_METRICS=true
-      - METRICS_PORT=9090
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-qwen3-embedding:0.6b}
       - RATE_LIMIT_STORAGE=redis://:${REDIS_PASSWORD}@redis:6379/1
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0.0}
-      - ENABLE_LEGACY_V1=${ENABLE_LEGACY_V1:-false}
+      # SECURITY: fixo em false, NÃO interpolado do .env (mesma classe de vazamento
+      # de config de dev já corrigida em ALLOW_ANONYMOUS_ANALYSIS): true reabriria
+      # as rotas /api/v1/*.
+      - ENABLE_LEGACY_V1=false
       - LEGACY_V1_SUNSET_DATE=${LEGACY_V1_SUNSET_DATE:-2025-03-01}
       # HITL (deve espelhar o serviço api — worker executa o grafo que interrompe)
       - MEDSAFE_ENABLE_HITL=${MEDSAFE_ENABLE_HITL:-true}
@@ -288,6 +324,8 @@ services:
       # 360s acima — senão o SIGKILL chega antes de o drain terminar.
       - MEDSAFE_WORKER_DRAIN_TIMEOUT=${MEDSAFE_WORKER_DRAIN_TIMEOUT:-300.0}
       - MEDSAFE_WORKER_STALE_JOB_SECONDS=${MEDSAFE_WORKER_STALE_JOB_SECONDS:-600.0}
+      # Intervalo da varredura periódica de jobs órfãos em "running"
+      - MEDSAFE_WORKER_STALE_SWEEP_SECONDS=${MEDSAFE_WORKER_STALE_SWEEP_SECONDS:-60.0}
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data
@@ -327,6 +365,10 @@ services:
       dockerfile: Dockerfile
     container_name: medsafe_retention_worker
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     command: ["python", "-m", "backend.app.workers.data_retention_worker"]
     environment:
       - ENVIRONMENT=production
@@ -341,6 +383,15 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0.0}
+      # Prazos de retenção (dias). Antes não eram repassados: alterar no .env
+      # não mudava nada. Confirme os valores com o responsável jurídico.
+      - RETENTION_ANALYSIS_JOBS_DAYS=${RETENTION_ANALYSIS_JOBS_DAYS:-365}
+      - RETENTION_TRIAGES_DAYS=${RETENTION_TRIAGES_DAYS:-1825}
+      - RETENTION_REPORTS_DAYS=${RETENTION_REPORTS_DAYS:-1825}
+      - RETENTION_HITL_REVIEWS_DAYS=${RETENTION_HITL_REVIEWS_DAYS:-1825}
+      - RETENTION_USER_SESSIONS_DAYS=${RETENTION_USER_SESSIONS_DAYS:-90}
+      - RETENTION_INGEST_JOBS_DAYS=${RETENTION_INGEST_JOBS_DAYS:-180}
+      - RETENTION_INTERVAL_HOURS=${RETENTION_INTERVAL_HOURS:-24}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -501,8 +552,9 @@ services:
     healthcheck:
       # O Alertmanager lê o webhook_url_file só na HORA de notificar (v0.33.1
       # notify/discord/discord.go:144) — a config carrega mesmo sem o secret. O
-      # `test -s` torna arquivo ausente/vazio visível como unhealthy (fail-fast).
-      test: ["CMD-SHELL", "test -s /etc/alertmanager/secrets/discord_webhook_url && wget --quiet --tries=1 --spider http://127.0.0.1:9093/-/healthy"]
+      # `test -s` torna arquivo ausente/vazio visível como unhealthy (fail-fast);
+      # `test -r` pega o arquivo ILEGÍVEL para o uid do Alertmanager (chmod 600).
+      test: ["CMD-SHELL", "test -s /etc/alertmanager/secrets/discord_webhook_url && test -r /etc/alertmanager/secrets/discord_webhook_url && wget --quiet --tries=1 --spider http://127.0.0.1:9093/-/healthy"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -599,7 +651,10 @@ services:
     environment:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@medsafe.com}
       # SECURITY: Password MUST be set via .env - no default allowed in production
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?PGADMIN_PASSWORD must be set in .env}
+      # ":-" e não ":?": a interpolação é avaliada mesmo com o profile "debug"
+      # inativo, e a variável vazia do env.prod.example abortava o `up` inteiro.
+      # Sem senha o pgAdmin simplesmente se recusa a iniciar.
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-}
     volumes:
       - pgadmin_data:/var/lib/pgadmin
     ports:

@@ -1,3 +1,8 @@
+# Monitoramento para DESENVOLVIMENTO (acompanha docker-compose.yml).
+# NÃO usar em produção: o docker-compose.prod.yml já traz a observabilidade,
+# com portas em loopback e /metrics autenticado.
+name: medsafe-dev-monitoring
+
 # Docker Compose - Monitoring Stack (Prometheus + Grafana)
 # SKILLS: @prometheus-configuration, @grafana-dashboards, @deployment-pipeline-design
 
@@ -96,6 +101,9 @@ services:
 
 networks:
   medsafe_medsafe_network:
+    # Rede do stack de DESENVOLVIMENTO (projeto medsafe-dev). O stack de
+    # produção já inclui Prometheus/Grafana/Alertmanager no próprio compose.
+    name: medsafe-dev_medsafe_network
     external: true
 
 volumes:

@@ -24,6 +24,7 @@ from ..db.database import get_db_context
 from ..db.models import AnalysisJob, Report, Triage
 from ..langgraph_agents import get_graph
 from ..langgraph_agents.config import get_settings as get_langgraph_settings
+from ..langgraph_agents.state import normalize_risk_level
 from .response_formatter import (
     build_recommendations_from_state,
     compute_accuracy,
@@ -287,18 +288,31 @@ class AnalysisOrchestrator:
         )
         conditions = patient_data.get("conditions", patient_data.get("cid_codes", []))
 
-        # Create initial state for LangGraph
-        initial_state = {
-            "patient_data": {
-                "age": patient_data.get("age", 0),
+        # Create initial state for LangGraph.
+        # SAFETY: repassa TODOS os campos validados. A versão anterior
+        # reconstruía o dict com 8 chaves e descartava lactating, sex, height,
+        # creatinine, gfr, renal_stage, alt, ast, bilirubin, child_pugh e
+        # previous_adverse_reactions — as regras de lactação e de ajuste
+        # renal/hepático nunca disparavam. Idade ausente permanece None
+        # (antes virava 0, i.e. "recém-nascido").
+        normalized_patient = dict(patient_data)
+        normalized_patient.pop("meds_in_use", None)
+        normalized_patient.pop("cid_codes", None)
+        normalized_patient.update(
+            {
+                "age": patient_data.get("age"),
                 "weight": patient_data.get("weight"),
-                "conditions": conditions,
-                "current_medications": current_meds,
-                "allergies": patient_data.get("allergies", []),
-                "pregnant": patient_data.get("pregnant", False),
+                "conditions": conditions or [],
+                "current_medications": current_meds or [],
+                "allergies": patient_data.get("allergies") or [],
+                "pregnant": bool(patient_data.get("pregnant", False)),
                 "renal_function": patient_data.get("renal_function"),
                 "hepatic_function": patient_data.get("hepatic_function"),
-            },
+            }
+        )
+
+        initial_state = {
+            "patient_data": normalized_patient,
             "medication_text": medication_text or "unknown",
             "session_id": session_id,
             "triage_id": triage_id,
@@ -344,19 +358,34 @@ class AnalysisOrchestrator:
             return None
 
         with get_db_context() as db:
-            report = Report(
-                triage_id=triage_id,
-                risk_level=str(result.get("risk_level", "unknown")),
-                contraindications=result.get("contraindications", []),
-                interactions=result.get("interactions", []),
-                dosage_adjustments=result.get("dosage_adjustments", []),
-                adverse_reactions=result.get("adverse_reactions", []),
-                evidence_links=result.get("evidence_links", []),
-                model_used=result.get("model_used", settings.ollama_llm),
-                confidence_score=result.get("confidence_score", 0.0),
-                is_final=not result.get("requires_human_review", False),
+            values = {
+                "risk_level": normalize_risk_level(result.get("risk_level")),
+                "contraindications": result.get("contraindications", []),
+                "interactions": result.get("interactions", []),
+                "dosage_adjustments": result.get("dosage_adjustments", []),
+                "adverse_reactions": result.get("adverse_reactions", []),
+                "evidence_links": result.get("evidence_links", []),
+                "model_used": result.get("model_used", settings.ollama_llm),
+                "confidence_score": result.get("confidence_score", 0.0),
+                "is_final": not result.get("requires_human_review", False),
+            }
+
+            # Um job reenfileirado (drain timeout, recuperação de órfão) roda de
+            # novo para a MESMA triagem. Atualiza o laudo ainda não finalizado
+            # em vez de inserir um segundo — senão o HITL podia finalizar um
+            # laudo enquanto a API devolvia o outro.
+            report = (
+                db.query(Report)
+                .filter(Report.triage_id == triage_id)
+                .order_by(Report.created_at.desc())
+                .first()
             )
-            db.add(report)
+            if report is not None and not report.is_final:
+                for key, value in values.items():
+                    setattr(report, key, value)
+            else:
+                report = Report(triage_id=triage_id, **values)
+                db.add(report)
 
             # Update triage status
             db_triage = db.query(Triage).filter(Triage.id == triage_id).first()

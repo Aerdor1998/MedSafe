@@ -80,18 +80,20 @@ class LoginRequest(BaseModel):
     como o `admin@medsafe.local` seedado (422 antes de chegar à rota).
     """
 
-    email: str
-    password: str
+    # Limites: valores enormes ou com NUL faziam o bcrypt lançar ValueError
+    # (HTTP 500 só para e-mails existentes — um oráculo de enumeração).
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=256)
 
 
 class RefreshTokenRequest(BaseModel):
     """Schema de requisição de refresh token"""
 
-    refresh_token: str
+    refresh_token: str = Field(..., min_length=1, max_length=4096)
 
 
 class ChangePasswordRequest(BaseModel):
     """Authenticated password rotation request."""
 
-    current_password: str
-    new_password: str = Field(..., min_length=12)
+    current_password: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=12, max_length=256)

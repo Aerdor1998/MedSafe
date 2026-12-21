@@ -1,3 +1,15 @@
+# Projeto Compose PRÓPRIO para desenvolvimento.
+#
+# Sem `name:`, este arquivo e o docker-compose.prod.yml resolviam para o mesmo
+# projeto ("medsafe", nome do diretório) e para o MESMO volume
+# medsafe_postgres_data: `make db-reset` ou `medsafe-full-stop.sh --clean`
+# (ambos `down -v` neste arquivo) apagavam o banco de produção, e os scripts de
+# start derrubavam os serviços de produção como "órfãos".
+#
+# ATENÇÃO na primeira subida após esta mudança: os volumes de dev passam a se
+# chamar medsafe-dev_*. Dados de dev antigos continuam em medsafe_* (intactos).
+name: medsafe-dev
+
 services:
   # Ollama com modelos pré-carregados + GPU NVIDIA (obrigatório).
   # No WSL2 o driver fica no Windows; o Docker Engine do WSL precisa do

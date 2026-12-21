@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, List
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 
 from ..config import settings
 
@@ -20,6 +21,11 @@ logger = logging.getLogger(__name__)
 # Máximo de páginas de PDF rasterizadas e enviadas ao VLM em uma análise
 # (bulas têm o nome/seções principais nas primeiras páginas; limita custo).
 MAX_PDF_PAGES = 3
+# Teto do lado maior de cada página rasterizada. O tamanho do bitmap depende do
+# MediaBox do PDF, não do tamanho do arquivo: um PDF de 331 bytes com página de
+# 9000x9000 pt gerava bitmap de 18000x18000 (≈2,2 GB de RAM) e travava a API.
+MAX_PDF_RENDER_SIDE_PX = 2400
+PDF_RENDER_SCALE = 2.0  # ≈144 DPI: legível para o VLM sem estourar payload
 
 
 class VisionAgent:
@@ -70,11 +76,13 @@ class VisionAgent:
             return result
 
         except Exception as e:
-            logger.error(f"Erro na análise de documento: {e}")
+            # Só a classe do erro: str(e) pode trazer o corpo da resposta do
+            # Ollama ou o host interno, e era devolvido ao cliente com HTTP 200.
+            logger.error("Erro na análise de documento: %s", type(e).__name__)
             return {
                 "session_id": session_id,
                 "status": "error",
-                "error_message": str(e),
+                "error_message": "Não foi possível processar o documento.",
                 "processing_time": 0,
             }
 
@@ -107,7 +115,8 @@ class VisionAgent:
         """Analisar PDF: rasteriza as páginas em PNG e envia ao VLM."""
         try:
             raw_pdf = self._get_raw_bytes(pdf_data)
-            images = self._pdf_to_images(raw_pdf)
+            # Rasterização é CPU-bound: fora do event loop para não travar a API.
+            images = await run_in_threadpool(self._pdf_to_images, raw_pdf)
 
             prompt = self._build_vision_prompt()
             response = await self._call_ollama_vision(prompt, images)
@@ -151,8 +160,13 @@ class VisionAgent:
 
             images: List[str] = []
             for idx in range(pages_to_render):
-                # scale=2.0 ≈ 144 DPI: legível para o VLM sem estourar payload
-                pil_image = doc[idx].render(scale=2.0).to_pil()
+                page = doc[idx]
+                width_pt, height_pt = page.get_size()
+                longest = max(float(width_pt), float(height_pt), 1.0)
+                # Reduz a escala para páginas grandes: o lado maior nunca passa
+                # de MAX_PDF_RENDER_SIDE_PX, qualquer que seja o MediaBox.
+                scale = min(PDF_RENDER_SCALE, MAX_PDF_RENDER_SIDE_PX / longest)
+                pil_image = page.render(scale=scale).to_pil()
                 buf = io.BytesIO()
                 pil_image.save(buf, format="PNG")
                 images.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
@@ -235,14 +249,12 @@ Responda em formato JSON válido com a seguinte estrutura:
                 response = await client.post(self.ollama_url, json=payload)
 
                 if response.status_code != 200:
-                    raise Exception(
-                        f"Erro na API Ollama: {response.status_code} - {response.text}"
-                    )
+                    raise RuntimeError(f"Ollama respondeu HTTP {response.status_code}")
 
                 return response.json()
 
         except Exception as e:
-            logger.error(f"Erro na chamada Ollama: {e}")
+            logger.error("Erro na chamada Ollama: %s", type(e).__name__)
             raise
 
     def _parse_vision_response(

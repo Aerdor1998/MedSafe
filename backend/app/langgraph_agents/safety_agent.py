@@ -16,6 +16,7 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List
 
+from ..services.patient_safety_rules import mentions_pregnancy
 from .base_agent import BaseAgent
 from .state import MedSafeState, RiskLevel, SafetyClassification
 
@@ -493,17 +494,21 @@ Você é a última linha de defesa. Seja conservador e cauteloso.
 
         # Rule 5: Escalate vulnerable populations
         patient_data = state.get("patient_data", {})
-        conditions = [c.lower() for c in patient_data.get("conditions", [])]
-        is_pregnant_condition = any(
-            keyword in " ".join(conditions)
-            for keyword in ["pregnancy", "pregnant", "gestação"]
-        )
+        # Mesma detecção do serviço de contraindicações (sem acento, "gestante",
+        # "gravida"...); a lista antiga só conhecia 3 grafias.
+        is_pregnant_condition = mentions_pregnancy(patient_data.get("conditions") or [])
         # Gravidez é um CAMPO booleano no MedSafe (não uma condition string)
         if patient_data.get("pregnant") or is_pregnant_condition:
             escalation_reasons.append("Vulnerable population (pregnancy)")
 
+        # isinstance: idade 0 (lactente) é falsy e ficava fora da regra;
+        # limiares inclusivos alinhados ao restante do sistema (>= 75).
         age = patient_data.get("age")
-        if age and (age < 18 or age > 75):
+        if (
+            isinstance(age, (int, float))
+            and not isinstance(age, bool)
+            and (age < 18 or age >= 75)
+        ):
             escalation_reasons.append(f"Vulnerable population (age {age})")
 
         # Return decision.

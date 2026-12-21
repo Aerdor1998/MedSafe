@@ -30,8 +30,50 @@ from .drug_identifier import IdentificationMethod, get_drug_identifier
 # Movido de agents/ para services/ para evitar circular import
 from .interaction_classifier import SeverityLevel, get_classifier_agent
 from .openfda_service import OpenFDAService
+from .patient_safety_rules import (
+    alert_matches,
+    allergy_contraindications,
+    clean_drug_term,
+    contains_term,
+    fold,
+    mentions_pregnancy,
+    population_contraindications,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class InteractionBaseUnavailable(RuntimeError):
+    """A base de interações (CSV) não pôde ser lida — resultado seria um falso 'nada'."""
+
+
+_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+# Rótulos gravados na tabela drug_interactions (PT/EN) -> vocabulário do sistema.
+DB_SEVERITY_ALIASES = {
+    "critical": "critical",
+    "critica": "critical",
+    "critico": "critical",
+    "contraindicada": "critical",
+    "contraindicado": "critical",
+    "high": "high",
+    "alta": "high",
+    "alto": "high",
+    "grave": "high",
+    "major": "high",
+    "severe": "high",
+    "medium": "medium",
+    "moderate": "medium",
+    "moderada": "medium",
+    "moderado": "medium",
+    "media": "medium",
+    "medio": "medium",
+    "low": "low",
+    "baixa": "low",
+    "baixo": "low",
+    "leve": "low",
+    "minor": "low",
+}
 
 
 class DrugInteractionService:
@@ -590,16 +632,19 @@ class DrugInteractionService:
             logger.info("   No other medications to check for interactions")
             return []
 
-        # 0) Fast path: DB lookup (if drug_interactions table is populated)
+        # 0) DB lookup (se a tabela drug_interactions estiver populada).
+        # NÃO encerra a busca: antes, um acerto no banco para o par A–B devolvia
+        # só ele e escondia as interações do CSV para os pares A–C, A–D...
+        db_results: List[Dict[str, Any]] = []
         try:
             db_results = self._find_interactions_db(
                 drug_normalized, other_normalized_map
             )
             if db_results:
                 logger.info(f"DB interactions found: {len(db_results)}")
-                return db_results
         except Exception as e:
             logger.debug(f"DB lookup skipped/fallback to CSV: {e}")
+        db_pairs = {frozenset((i.get("drug1"), i.get("drug2"))) for i in db_results}
 
         # 1) Fallback: Buscar interações no CSV com filtro rápido
         try:
@@ -641,6 +686,9 @@ class DrugInteractionService:
                             drug_normalized == drug2_normalized
                             and other_norm == drug1_normalized
                         ):
+                            # Par já devolvido pelo banco: não duplicar
+                            if frozenset((drug_normalized, other_norm)) in db_pairs:
+                                break
                             interaction_data = {
                                 "drug1": row["Drug 1"],
                                 "drug2": row["Drug 2"],
@@ -667,9 +715,22 @@ class DrugInteractionService:
                 )
 
         except Exception as e:
-            logger.error(f"Erro ao buscar interações: {e}")
+            # FAIL-SAFE: base ilegível/ausente NÃO é "nenhuma interação". Antes o
+            # erro era só logado e a função devolvia [] — com o CSV fora do
+            # container, toda análise saía sem interações e "saudável".
+            logger.error("Base de interações indisponível: %s", type(e).__name__)
+            raise InteractionBaseUnavailable(
+                "Base de interações medicamentosas indisponível"
+            ) from e
 
-        return interactions
+        return db_results + interactions
+
+    def interaction_base_available(self) -> bool:
+        """True se o arquivo da base de interações existe e não está vazio."""
+        try:
+            return self.db_path.is_file() and self.db_path.stat().st_size > 0
+        except OSError:
+            return False
 
     def _find_interactions_db(
         self, drug_norm: str, other_map: Dict[str, str]
@@ -705,14 +766,35 @@ class DrugInteractionService:
                         "drug1": drug_norm,
                         "drug2": other_norm,
                         "description": desc,
-                        "severity": row.severity
-                        or self._classify_severity(desc, drug_norm, other_norm),
+                        "severity": self._db_severity(
+                            row.severity, desc, drug_norm, other_norm
+                        ),
                         "category": row.interaction_type or "DrugInteractionDB",
                         "source": row.source or "db",
                     }
                 )
 
         return interactions
+
+    def _db_severity(
+        self, stored: Optional[str], description: str, drug_a: str, drug_b: str
+    ) -> str:
+        """Severidade de uma linha do banco no vocabulário do sistema.
+
+        Os scripts de carga gravam rótulos em português ("grave", "crítica",
+        "moderada"...). Todo o resto do sistema compara com
+        critical/high/medium/low: um "grave" valia ZERO na ordenação e o risco
+        geral saía "low". Rótulo desconhecido nunca rebaixa: usa o maior entre o
+        mapeado e o classificado pela descrição.
+        """
+        mapped = DB_SEVERITY_ALIASES.get(fold(stored)) if stored else None
+        if mapped is None:
+            # Sem rótulo reconhecível: descrição decide, com piso "medium".
+            mapped = "medium"
+        if not (description or "").strip():
+            return mapped  # nada para classificar: vale o rótulo gravado
+        classified = self._classify_severity(description, drug_a, drug_b)
+        return max((mapped, classified), key=lambda level: _SEVERITY_RANK.get(level, 1))
 
     async def find_interactions_with_fallback(
         self, drug_name: str, other_drugs: List[str]
@@ -948,6 +1030,7 @@ class DrugInteractionService:
         patient_conditions: List[str],
         allergies: List[str],
         pregnant: bool = False,
+        patient_data: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Analisar contraindicações baseado em condições do paciente
@@ -957,36 +1040,42 @@ class DrugInteractionService:
             patient_conditions: Condições médicas do paciente
             allergies: Alergias conhecidas
             pregnant: Se o paciente está grávida (campo booleano do paciente)
+            patient_data: Dados completos do paciente (idade, função renal/
+                hepática...) para os alertas por população
 
         Returns:
             Lista de contraindicações identificadas
         """
         contraindications = []
-        drug_normalized = self._normalize_drug_name(drug_name)
+        drug_clean = clean_drug_term(drug_name)
+        drug_normalized = self._normalize_drug_name(drug_clean)
 
-        # Gravidez é um campo booleano do paciente (não uma condition string):
-        # verificar teratogênicos categoria X FDA via nome canônico
+        # Gestação: campo booleano OU citada nas condições em texto livre
+        # ("gestante", "gestacao", "gravida"...).
+        pregnant = bool(pregnant) or mentions_pregnancy(patient_conditions)
         if pregnant:
             contraindications.extend(
                 self._get_pregnancy_contraindications(drug_normalized)
             )
 
-        # Verificar alergias
-        for allergy in allergies:
-            allergy_normalized = self._normalize_drug_name(allergy)
-            if (
-                allergy_normalized in drug_normalized
-                or drug_normalized in allergy_normalized
-            ):
-                contraindications.append(
-                    {
-                        "type": "Alergia Conhecida",
-                        "description": f"Paciente possui alergia conhecida a {allergy}",
-                        "severity": "critical",
-                        "source": "Histórico do Paciente",
-                        "recommendation": "CONTRAINDICADO - Não administrar",
-                    }
-                )
+        # Alergias: mesmo fármaco, mesma classe e reatividade cruzada
+        contraindications.extend(
+            allergy_contraindications(
+                drug_name=drug_clean,
+                drug_canonical=drug_normalized,
+                allergies=allergies,
+                normalize=self._normalize_drug_name,
+            )
+        )
+
+        # Alertas por população (pediatria, idoso, renal, hepático, gestação D)
+        contraindications.extend(
+            population_contraindications(
+                drug_name=drug_clean,
+                drug_canonical=drug_normalized,
+                patient_data=patient_data or {},
+            )
+        )
 
         # Contraindicações baseadas em condições comuns
         condition_contraindications = self._get_condition_contraindications(
@@ -1014,7 +1103,7 @@ class DrugInteractionService:
         ).get("contraindicated", [])
 
         for contraindicated in contraindicated_list:
-            if contraindicated.lower() in drug_lower:
+            if alert_matches(contraindicated, {fold(drug_lower)}):
                 # LGPD/PHI: não logar nome do medicamento em plaintext
                 logger.info(
                     "Contraindicação de gravidez detectada (teratogênico categoria X)"
@@ -1034,6 +1123,27 @@ class DrugInteractionService:
                         ),
                     }
                 ]
+
+        high_risk_list = POPULATION_DRUG_ALERTS.get(PopulationRisk.PREGNANCY, {}).get(
+            "high_risk", []
+        )
+        if any(alert_matches(name, {fold(drug_lower)}) for name in high_risk_list):
+            logger.info("Medicamento de alto risco na gestação detectado (categoria D)")
+            return [
+                {
+                    "type": "Alto Risco em Gestação",
+                    "description": (
+                        "Medicamento com risco fetal demonstrado (categoria D FDA): "
+                        "uso na gravidez apenas se o benefício superar o risco"
+                    ),
+                    "severity": "high",
+                    "source": "Regras Clínicas - Alertas Populacionais (FDA)",
+                    "recommendation": (
+                        "Evitar na gestação; discutir alternativa terapêutica "
+                        "com o prescritor"
+                    ),
+                }
+            ]
 
         return []
 
@@ -1201,12 +1311,21 @@ class DrugInteractionService:
             "hypertension": [],
         }
 
+        # Comparação sem acento e por termo inteiro: "insuficiencia cardiaca"
+        # (sem acento) não casava com a chave acentuada, "renal" casava dentro
+        # de "adrenal", e listas com "aspirin"/"nsaid" nunca casavam com o nome
+        # canônico ("acetylsalicylic acid") nem com os AINEs não listados.
+        drug_terms = {fold(drug_normalized)} - {""}
+        seen_pairs = set()
         for condition in conditions:
-            condition_lower = condition.lower().strip()
+            condition_folded = fold(condition)
             for condition_key, contraindicated_drugs in condition_drug_map.items():
-                if condition_key in condition_lower:
+                if contains_term(condition_folded, fold(condition_key)):
                     for contra_drug in contraindicated_drugs:
-                        if contra_drug in drug_normalized:
+                        if (condition, contra_drug) in seen_pairs:
+                            continue
+                        if alert_matches(contra_drug, drug_terms):
+                            seen_pairs.add((condition, contra_drug))
                             contraindications.append(
                                 {
                                     "type": f"Contraindicação por {condition}",

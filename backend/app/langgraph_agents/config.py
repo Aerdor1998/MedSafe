@@ -115,9 +115,12 @@ class LangGraphSettings(BaseSettings):
     block_on_critical_violations: bool = True
 
     # HITL Configuration
-    # HITL is off by default because the current checkpointer is MemorySaver (non-persistent).
-    # Enable only when you accept in-memory state or when persistent checkpointing is implemented.
-    enable_hitl: bool = False
+    # Ligado por padrão (MEDSAFE_ENABLE_HITL=false desliga): com o default
+    # antigo (False), qualquer deploy que não fosse o docker-compose.prod.yml
+    # finalizava casos críticos como "completed", sem fila de revisão. O estado
+    # é persistido em analysis_jobs — o motivo original do default (MemorySaver
+    # volátil) não se aplica mais.
+    enable_hitl: bool = True
     hitl_timeout_seconds: int = 300  # 5 minutes for human review
     auto_escalate_critical: bool = True  # Always escalate CRITICAL risks
 

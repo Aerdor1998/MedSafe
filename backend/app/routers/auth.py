@@ -7,9 +7,12 @@ FASE 1.2: Audit logging integration
 """
 
 import logging
+import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import func
 
 from ..auth.jwt import (
     create_access_token,
@@ -26,12 +29,15 @@ from ..auth.models import (
     User,
     UserCreate,
 )
+from ..auth.password import hash_password, verify_password
 from ..auth.rbac import UserRole, require_admin
+from ..config import settings
 from ..db.database import get_db_context
 from ..db.user_models import User as DBUser
 from ..db.user_models import UserSession as DBUserSession
 from ..middleware.rate_limit import limiter
 from ..utils.audit_logger import AuditEventType, audit_logger
+from ..utils.client_ip import get_client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,45 @@ router = APIRouter(
     prefix="/api/v2/auth",
     tags=["authentication"],
 )
+
+
+INVALID_CREDENTIALS_DETAIL = (
+    "Incorrect email or password. Repeated failures temporarily lock the account."
+)
+
+# Hash bcrypt válido de uma senha aleatória descartada: só serve para gastar o
+# mesmo tempo de verificação quando o usuário não existe ou está bloqueado.
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+
+
+def _burn_password_check(password: str) -> None:
+    """Executa uma verificação bcrypt descartável (equaliza o tempo de resposta)."""
+    try:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
+    except Exception:
+        pass
+
+
+def _password_matches(user: DBUser, password: str) -> bool:
+    """verify_password que nunca propaga erro do backend de hash como HTTP 500."""
+    try:
+        return bool(user.verify_password(password))
+    except Exception:
+        return False
+
+
+def _header_value(request: Request, name: str, max_length: int) -> Optional[str]:
+    """Cabeçalho aparado ao tamanho da coluna (valor longo derrubava o INSERT)."""
+    value = request.headers.get(name)
+    return value[:max_length] if value else None
+
+
+def _refresh_expiry() -> datetime:
+    return datetime.utcnow() + timedelta(days=settings.jwt_refresh_expire_days)
+
+
+def _access_ttl_seconds() -> int:
+    return int(settings.jwt_expire_minutes) * 60
 
 
 # ============================================================================
@@ -120,70 +165,78 @@ async def login(request: Request, credentials: LoginRequest):
     - access_token: Short-lived token for API requests
     - refresh_token: Long-lived token for renewing access
     """
+    client_ip = get_client_ip(request)
+    email = credentials.email.strip()
+    # Mesma resposta para e-mail inexistente, senha errada e conta bloqueada:
+    # antes a conta bloqueada respondia 403 ANTES de checar a senha, e seis
+    # requisições bastavam para saber se um e-mail existia.
+    invalid_credentials = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=INVALID_CREDENTIALS_DETAIL,
+    )
+
     with get_db_context() as db:
-        # Find user by email
-        user = db.query(DBUser).filter(DBUser.email == credentials.email).first()
+        # Find user by email (sem diferenciar maiúsculas/minúsculas)
+        user = (
+            db.query(DBUser)
+            .filter(
+                func.lower(DBUser.email) == email.lower(),
+                DBUser.is_deleted.isnot(True),
+            )
+            .first()
+        )
 
         if not user:
-            # FASE 1.2: Log failed login (unknown user)
+            # Trabalho de bcrypt equivalente ao de um usuário real: sem isso o
+            # tempo de resposta revela quais e-mails existem.
+            _burn_password_check(credentials.password)
             audit_logger.auth_login_failed(
-                username=credentials.email,
-                client_ip=request.client.host if request.client else "unknown",
+                username=email,
+                client_ip=client_ip,
                 reason="user_not_found",
                 user_agent=request.headers.get("user-agent"),
                 request_id=getattr(request.state, "request_id", None),
             )
+            raise invalid_credentials
 
-            # Don't reveal if email exists
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Incorrect email or password",
-            )
-
-        # Check if account is locked
+        # Conta bloqueada: não testa a senha (um 401/403 diferente serviria de
+        # oráculo de senha durante o bloqueio) e responde como credencial inválida.
         if user.is_locked():
-            # FASE 1.2: Log locked account access attempt
+            _burn_password_check(credentials.password)
             audit_logger.auth_login_failed(
-                username=credentials.email,
-                client_ip=request.client.host if request.client else "unknown",
+                username=email,
+                client_ip=client_ip,
                 reason="account_locked",
                 user_agent=request.headers.get("user-agent"),
                 request_id=getattr(request.state, "request_id", None),
             )
-
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account locked due to multiple failed login attempts. Try again later.",
-            )
+            raise invalid_credentials
 
         # Verify password
-        if not user.verify_password(credentials.password):
+        if not _password_matches(user, credentials.password):
             user.record_failed_login()
             db.commit()
 
             # FASE 1.2: Log wrong password attempt
             audit_logger.auth_login_failed(
-                username=credentials.email,
-                client_ip=request.client.host if request.client else "unknown",
+                username=email,
+                client_ip=client_ip,
                 reason="invalid_password",
                 user_agent=request.headers.get("user-agent"),
                 request_id=getattr(request.state, "request_id", None),
                 failed_attempts=user.failed_login_attempts,
             )
 
-            logger.warning(f"Failed login attempt for user: {user.email}")
+            logger.warning("Failed login attempt (user_id=%s)", user.id)
 
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Incorrect email or password",
-            )
+            raise invalid_credentials
 
         # Check if user is active
         if not user.is_active:
             # FASE 1.2: Log disabled account access attempt
             audit_logger.auth_login_failed(
-                username=credentials.email,
-                client_ip=request.client.host if request.client else "unknown",
+                username=email,
+                client_ip=client_ip,
                 reason="account_disabled",
                 user_agent=request.headers.get("user-agent"),
                 request_id=getattr(request.state, "request_id", None),
@@ -199,7 +252,7 @@ async def login(request: Request, credentials: LoginRequest):
         db.commit()
 
         # SECURITY FIX: Create tokens with device tracking
-        device_id = request.headers.get("X-Device-ID")
+        device_id = _header_value(request, "X-Device-ID", 255)
         access_token, access_jti = create_access_token(
             data={"sub": str(user.id), "role": user.role.value}, device_id=device_id
         )
@@ -211,9 +264,9 @@ async def login(request: Request, credentials: LoginRequest):
         refresh_session = DBUserSession(
             user_id=user.id,
             jti=refresh_jti,
-            expires_at=datetime.utcnow() + timedelta(days=7),
-            user_agent=request.headers.get("user-agent"),
-            ip_address=request.client.host if request.client else None,
+            expires_at=_refresh_expiry(),
+            user_agent=_header_value(request, "user-agent", 500),
+            ip_address=client_ip,
             device_info=device_id,
         )
 
@@ -224,7 +277,7 @@ async def login(request: Request, credentials: LoginRequest):
         audit_logger.auth_login_success(
             user_id=str(user.id),
             username=user.email,
-            client_ip=request.client.host if request.client else "unknown",
+            client_ip=client_ip,
             user_agent=request.headers.get("user-agent"),
             request_id=getattr(request.state, "request_id", None),
             role=user.role.value,
@@ -235,17 +288,17 @@ async def login(request: Request, credentials: LoginRequest):
             user_id=str(user.id),
             token_type="access",
             jti=access_jti,
-            client_ip=request.client.host if request.client else "unknown",
+            client_ip=client_ip,
             request_id=getattr(request.state, "request_id", None),
         )
 
-        logger.info(f"User logged in: {user.email} (role: {user.role})")
+        logger.info("User logged in (user_id=%s, role=%s)", user.id, user.role.value)
 
         return Token(
             access_token=access_token,
             refresh_token=refresh_token_str,
             token_type="bearer",
-            expires_in=1800,  # 30 minutes
+            expires_in=_access_ttl_seconds(),
         )
 
 
@@ -288,6 +341,9 @@ async def refresh_token(request: Request, refresh_request: RefreshTokenRequest):
                 db.query(DBUserSession)
                 .filter(DBUserSession.jti == str(refresh_jti))
                 .filter(DBUserSession.user_id == user_id)
+                # Lock de linha: duas renovações paralelas do MESMO refresh
+                # token não podem ambas rotacionar (duas famílias de tokens).
+                .with_for_update()
                 .first()
             )
 
@@ -313,7 +369,7 @@ async def refresh_token(request: Request, refresh_request: RefreshTokenRequest):
             stored_session.revoke(reason="token_rotation")
 
             # SECURITY FIX: Create new tokens with device tracking
-            device_id = request.headers.get("X-Device-ID")
+            device_id = _header_value(request, "X-Device-ID", 255)
             access_token, access_jti = create_access_token(
                 data={"sub": str(user.id), "role": user.role.value}, device_id=device_id
             )
@@ -325,22 +381,22 @@ async def refresh_token(request: Request, refresh_request: RefreshTokenRequest):
             new_refresh_session = DBUserSession(
                 user_id=user.id,
                 jti=refresh_jti,
-                expires_at=datetime.utcnow() + timedelta(days=7),
-                user_agent=request.headers.get("user-agent"),
-                ip_address=request.client.host if request.client else None,
+                expires_at=_refresh_expiry(),
+                user_agent=_header_value(request, "user-agent", 500),
+                ip_address=get_client_ip(request),
                 device_info=device_id,
             )
 
             db.add(new_refresh_session)
             db.commit()
 
-            logger.info(f"Token refreshed for user: {user.email}")
+            logger.info("Token refreshed (user_id=%s)", user.id)
 
             return Token(
                 access_token=access_token,
                 refresh_token=new_refresh_token,
                 token_type="bearer",
-                expires_in=1800,
+                expires_in=_access_ttl_seconds(),
             )
 
     except HTTPException:
