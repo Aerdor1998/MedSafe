@@ -264,3 +264,74 @@ class TestDrainGracioso:
 
         release.assert_called_once()
         assert release.call_args[0][0] == "job-9"
+
+
+class TestPeriodicStaleRecovery:
+    """A varredura de órfãos roda também com o worker no ar, não só no boot."""
+
+    @pytest.mark.asyncio
+    async def test_idle_loop_sweeps_orphans_and_survives_claim_errors(self):
+        import asyncio
+
+        from backend.app.workers import analysis_worker as worker
+
+        shutdown = asyncio.Event()
+        sweeps = []
+        claims = {"n": 0}
+
+        def claim():
+            claims["n"] += 1
+            if claims["n"] == 1:
+                raise RuntimeError("db blip")  # não pode derrubar o worker
+            return None
+
+        def recover():
+            sweeps.append(1)
+            if len(sweeps) >= 2:
+                shutdown.set()
+            return 1
+
+        await asyncio.wait_for(
+            worker._run_loop(
+                claim,
+                shutdown,
+                idle_sleep=0.01,
+                drain_timeout=1.0,
+                recover_stale=recover,
+                stale_sweep_interval=0.0,
+            ),
+            timeout=5,
+        )
+
+        assert len(sweeps) >= 2
+        assert claims["n"] >= 2
+
+    @pytest.mark.asyncio
+    async def test_unhandled_job_error_releases_the_job_and_keeps_running(self):
+        import asyncio
+        from unittest.mock import patch
+
+        from backend.app.workers import analysis_worker as worker
+
+        shutdown = asyncio.Event()
+        released = []
+        jobs = iter(["job-1"])
+
+        def claim():
+            job_id = next(jobs, None)
+            if job_id is None:
+                shutdown.set()
+            return job_id
+
+        async def failing_execute(job_id):
+            raise RuntimeError("could not persist result")
+
+        with patch.object(worker, "_execute_job", failing_execute), patch.object(
+            worker, "_release_job", lambda job_id, reason: released.append(job_id)
+        ):
+            await asyncio.wait_for(
+                worker._run_loop(claim, shutdown, idle_sleep=0.01, drain_timeout=1.0),
+                timeout=5,
+            )
+
+        assert released == ["job-1"]

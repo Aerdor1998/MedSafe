@@ -17,6 +17,12 @@ logger = logging.getLogger(__name__)
 # Criar engine do PostgreSQL
 DATABASE_URL = settings.database_url_safe
 
+# Sessões Postgres sempre em UTC: o código grava/compara timestamps em UTC e
+# dependia do default do servidor para isso ser verdade.
+_connect_args = (
+    {"options": "-c timezone=UTC"} if DATABASE_URL.startswith("postgres") else {}
+)
+
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
@@ -25,6 +31,11 @@ engine = create_engine(
     max_overflow=10,
     pool_timeout=30,
     echo=settings.debug,
+    # LGPD: sem isto, qualquer erro de banco embute "[parameters: {...}]" —
+    # a linha de triagem com dados do paciente — no texto da exceção, que vai
+    # para tracebacks de log e para o error tracking.
+    hide_parameters=True,
+    connect_args=_connect_args,
 )
 
 # Detect backend type (used by other modules like `user_models.py`)
