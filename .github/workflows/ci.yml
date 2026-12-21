@@ -220,11 +220,15 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           SECRET_KEY: ${{ env.SECRET_KEY }}
           JWT_SECRET: ${{ env.JWT_SECRET }}
+        # --no-cov: este job roda só um subconjunto (-k integration); o gate de
+        # cobertura (60%, pytest.ini da raiz) pertence ao job de testes unitários,
+        # que mede a suíte inteira. Sem isso o subconjunto reprova por cobertura.
         run: |
           pytest backend/tests/ \
             -k "integration" \
             -v \
-            --tb=short
+            --tb=short \
+            --no-cov
 
   # =================================================================
   # JOB 5: Security Scan
