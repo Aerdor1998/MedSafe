@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from slowapi.errors import RateLimitExceeded
 
+from .body_limit import DEFAULT_MAX_BODY_BYTES, BodySizeLimitMiddleware
 from .db_query_count import DBQueryCountMiddleware
 from .deprecation import DeprecationMiddleware
 from .logging import LoggingMiddleware  # Nosso middleware de logging
@@ -43,7 +44,11 @@ def register_middlewares(app: FastAPI, settings) -> None:
         app: FastAPI application instance
         settings: Application settings instance
     """
-    app.add_middleware(RequestIdMiddleware)
+    # ORDEM: add_middleware empilha — o ÚLTIMO adicionado é o mais externo.
+    # Externo → interno: RequestId, BodySizeLimit, Deprecation, Prometheus,
+    # CORS, TrustedHost, SecurityHeaders, (DBQueryCount), Logging.
+    # RequestId precisa ser o mais externo: antes era o mais interno e o
+    # LoggingMiddleware sempre registrava request_id=None.
     app.add_middleware(LoggingMiddleware)
 
     if getattr(settings, "debug", False) or getattr(settings, "testing", False):
@@ -78,4 +83,15 @@ def register_middlewares(app: FastAPI, settings) -> None:
     setup_prometheus()
 
     app.add_middleware(DeprecationMiddleware)
+
+    # Recusa corpos grandes antes de qualquer parse/autenticação.
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        max_body_bytes=int(
+            getattr(settings, "max_request_body_size", DEFAULT_MAX_BODY_BYTES)
+        ),
+        upload_max_bytes=int(getattr(settings, "max_upload_size", 10 * 1024 * 1024)),
+    )
+
+    app.add_middleware(RequestIdMiddleware)
     logger.info("Middleware stack initialized")

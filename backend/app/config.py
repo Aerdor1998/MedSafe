@@ -138,6 +138,8 @@ class Settings(BaseSettings):
 
     # Configurações de upload
     max_upload_size: int = 10 * 1024 * 1024  # 10MB
+    # Teto do corpo para rotas não-upload (JSON). Aplicado antes do parse.
+    max_request_body_size: int = 1024 * 1024  # 1MB
     allowed_extensions: Union[str, List[str]] = (
         "jpg,jpeg,png,pdf"  # Será parseado para lista
     )
