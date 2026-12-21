@@ -24,6 +24,7 @@ from ..services.clinical_rules import (
     PatientContext,
     calculate_gfr_cockroft_gault,
     get_rules_engine,
+    pending_review_recommendations,
 )
 from ..services.drug_interactions import get_interaction_service, normalize_drug_name
 from .base_agent import BaseAgent
@@ -108,6 +109,9 @@ Seja minucioso, preciso e baseado em evidências.
             "recommendations_text": "",
         }
         llm_failed = False
+        # True quando a própria análise determinística quebrou (ex.: banco fora
+        # durante a busca de interações). Nesse caso NÃO há resultado confiável.
+        analysis_failed = False
 
         # Analysis metadata for observability
         analysis_metadata = {
@@ -299,8 +303,21 @@ Seja minucioso, preciso e baseado em evidências.
         except Exception as e:
             self.agent_logger.error("Falha na análise clínica", exc_info=True)
             logger.error(f"ClinicalAgent critical error: {e}")
-            # Even on critical error, try to preserve any partial results
-            # The error will be logged but we'll return what we have
+            # FAIL-SAFE: preserva achados parciais, mas nunca os apresenta como
+            # análise concluída. Sem isto o estado saía com risk_level=LOW,
+            # requires_human_review=False e status "analyzed" mesmo quando a
+            # busca de interações tinha falhado antes de encontrar qualquer coisa.
+            analysis_failed = True
+            analysis_metadata["fallback_triggered"] = True
+            analysis_metadata["partial_analysis"] = True
+            analysis_metadata["analysis_error"] = type(e).__name__
+            recommendations["escalation_needed"] = True
+            recommendations["escalation_reasons"] = list(
+                recommendations.get("escalation_reasons") or []
+            ) + [
+                "Falha interna durante a análise clínica: resultado incompleto. "
+                "Revisão humana obrigatória."
+            ]
 
         # Step 5: Calculate confidence score (doesn't need LLM)
         try:
@@ -313,6 +330,19 @@ Seja minucioso, preciso e baseado em evidências.
                 confidence = max(0.3, confidence * 0.7)  # Reduce by 30% but min 0.3
         except Exception:
             confidence = 0.5 if interactions or contraindications else 0.3
+        if analysis_failed:
+            confidence = min(confidence, 0.3)
+
+        # Análise parcial ou pendente de revisão com risco "baixo": o template
+        # padrão diz "Pode ser prescrito normalmente", o que contradiz a
+        # exigência de revisão humana. Troca por orientação neutra.
+        partial = llm_failed or analysis_failed
+        if (partial or recommendations.get("escalation_needed")) and (
+            risk_level == RiskLevel.LOW
+        ):
+            recommendations["structured"] = pending_review_recommendations(
+                recommendations.get("structured"), partial=partial
+            )
 
         # Prepare state updates - ALWAYS return interactions/contraindications if found
         # Include escalation info from rules engine
@@ -338,7 +368,9 @@ Seja minucioso, preciso e baseado em evidências.
             ),
             "dosage_adjustments": recommendations.get("dosage_adjustments", []),
             "adverse_reactions": recommendations.get("adverse_reactions", []),
-            "status": "analyzed" if not llm_failed else "analyzed_partial",
+            "status": (
+                "analyzed_partial" if (llm_failed or analysis_failed) else "analyzed"
+            ),
             # New structured recommendations
             "structured_recommendations": recommendations.get("structured", {}),
             # Escalation info for SafetyAgent/HITL

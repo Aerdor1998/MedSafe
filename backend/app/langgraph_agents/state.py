@@ -132,6 +132,9 @@ class MedSafeState(TypedDict):
     # METADATA: Agent Ops & Observability (PDF pg 27-31)
     # ========================================================================
     model_used: str  # "ollama/medgemma:latest"
+    # Fontes usadas, fallback acionado, análise parcial etc. Precisa estar no
+    # schema: o LangGraph descarta chaves que não são canais do estado.
+    analysis_metadata: Dict[str, Any]
     agent_steps: List[str]  # Trace of agent execution path
     timestamps: Dict[str, datetime]  # Performance tracking
     error: Optional[str]  # Any errors encountered

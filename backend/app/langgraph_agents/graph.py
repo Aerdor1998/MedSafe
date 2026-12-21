@@ -38,17 +38,18 @@ WORKFLOW:
 import logging
 import threading
 from datetime import datetime
-from typing import Literal
+from typing import Any, Dict, Literal
 
 from langgraph.graph import END, StateGraph
 
+from ..services.clinical_rules import pending_review_recommendations
 from .clinical_agent import create_clinical_agent
 from .config import get_settings
 from .document_agent import create_document_agent
 from .hitl_agent import create_hitl_agent
 from .reflection_agent import create_reflection_agent
 from .safety_agent import create_safety_agent
-from .state import MedSafeState
+from .state import MedSafeState, SafetyClassification
 
 # Import all agents
 from .triage_agent import create_triage_agent
@@ -57,6 +58,52 @@ from .triage_agent import create_triage_agent
 
 
 logger = logging.getLogger(__name__)
+
+
+def _risk_value(raw: Any) -> str:
+    """Valor textual do risk_level (aceita enum ou str vinda de estado salvo)."""
+    return str(getattr(raw, "value", raw) or "").lower().strip()
+
+
+def apply_safety_failsafe(state: MedSafeState, updates: Dict[str, Any]) -> MedSafeState:
+    """Mescla a saída do SafetyAgent garantindo que a rota nunca "falhe aberta".
+
+    Dois guardrails determinísticos, independentes do LLM:
+
+    1. Se o SafetyAgent falhou (``handle_error`` devolve só ``error``/``status``)
+       o estado seguiria com ``requires_human_review`` herdado do agente clínico
+       — possivelmente ``False`` — e iria direto para ``finalize`` como
+       "completed" sem nenhuma validação de segurança. Agora força revisão.
+    2. Risco "baixo" que ainda exige revisão humana não pode sair com a
+       recomendação "Pode ser prescrito normalmente".
+    """
+    merged: Dict[str, Any] = {**state, **updates}
+
+    if updates.get("status") == "error" or updates.get("error"):
+        reasons = list(merged.get("escalation_reasons") or [])
+        reasons.append(
+            "Falha na validação de segurança automática: revisão humana obrigatória."
+        )
+        merged["requires_human_review"] = True
+        merged["escalation_reasons"] = reasons
+        merged["safety_classification"] = SafetyClassification.NEEDS_REVIEW
+        merged["status"] = "needs_review"
+        logger.error("SafetyAgent falhou — forçando revisão humana (fail-safe)")
+
+    if merged.get("requires_human_review") and _risk_value(
+        merged.get("risk_level")
+    ) in {"", "low"}:
+        metadata = merged.get("analysis_metadata") or {}
+        partial = bool(
+            metadata.get("partial_analysis")
+            or updates.get("status") == "error"
+            or updates.get("error")
+        )
+        merged["structured_recommendations"] = pending_review_recommendations(
+            merged.get("structured_recommendations"), partial=partial
+        )
+
+    return merged  # type: ignore[return-value]
 
 
 def finalize_report(state: MedSafeState) -> MedSafeState:
@@ -175,7 +222,7 @@ def create_medsafe_graph() -> StateGraph:
     def safety_node(state: MedSafeState) -> MedSafeState:
         """Safety node: Validate outputs and check guardrails"""
         updates = safety_agent.process(state)
-        return {**state, **updates}
+        return apply_safety_failsafe(state, updates)
 
     def hitl_node(state: MedSafeState) -> MedSafeState:
         """HITL node: Human physician review"""

@@ -887,6 +887,48 @@ class ClinicalRulesEngine:
         return recommendations
 
 
+_RECOMMENDATION_LIST_KEYS = (
+    "monitoring_required",
+    "laboratory_tests",
+    "patient_alerts",
+    "alternatives",
+    "follow_up",
+    "patient_counseling",
+)
+
+
+def pending_review_recommendations(
+    structured: Optional[Dict[str, Any]], partial: bool
+) -> Dict[str, Any]:
+    """Recomendações neutras para risco baixo que ainda exige revisão humana.
+
+    O template "low" diz "Pode ser prescrito normalmente". Isso contradiz um
+    resultado que está parcial (LLM/banco indisponível) ou aguardando revisão:
+    quem libera é o revisor, não o sistema. Mantém monitoramento e alertas já
+    gerados e troca apenas cabeçalho e ações imediatas.
+
+    Args:
+        structured: Recomendações estruturadas já geradas (ou None).
+        partial: True se a análise automática não rodou por completo.
+    """
+    result: Dict[str, Any] = dict(structured or {})
+    if partial:
+        result["header"] = "ANALISE INCOMPLETA - AGUARDA REVISAO HUMANA"
+        result["immediate_actions"] = [
+            "Nao prescrever com base apenas neste resultado",
+            "Analise automatica parcial: aguardar revisao de profissional habilitado",
+        ]
+    else:
+        result["header"] = "BAIXO RISCO APARENTE - AGUARDA REVISAO HUMANA"
+        result["immediate_actions"] = [
+            "Nenhuma interacao relevante identificada automaticamente",
+            "Aguardar revisao de profissional habilitado antes de prescrever",
+        ]
+    for key in _RECOMMENDATION_LIST_KEYS:
+        result.setdefault(key, [])
+    return result
+
+
 # Instância global
 _rules_engine = None
 
