@@ -21,6 +21,10 @@ fase arquitetural própria, migração de dados e testes de isolamento.
 - Autenticação JWT, RBAC, criação de usuários com papéis clínicos e rotação autenticada
   da senha bootstrap.
 - Revisão humana: `pharmacist`, `physician` e `admin` podem aprovar ou rejeitar HITL.
+  A fila (`GET /api/v2/hitl/queue`) mostra a esses papéis **todos** os casos pendentes
+  da implantação, com o conteúdo clínico necessário para decidir — é a única rota em
+  que um usuário lê a análise de outro, só enquanto ela aguarda revisão, e cada leitura
+  fica na trilha de auditoria. Fora da fila, cada usuário só acessa as próprias análises.
 - Métricas protegidas por Docker secret, portas de infraestrutura em loopback e
   verificações de segurança bloqueantes no CI.
 - Runbook de deploy, restore, rollback, health checks e gate clínico.

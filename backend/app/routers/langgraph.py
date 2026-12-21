@@ -23,6 +23,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import case
 
 from ..auth.rbac import (
     analysis_creator,
@@ -830,6 +831,146 @@ async def approve_analysis(
     except Exception:
         logger.exception("HITL approval failed")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+# ============================================================================
+# FILA DE REVISÃO HUMANA
+# ============================================================================
+
+# Limite de achados por caso na listagem (o laudo completo volta no /approve).
+MAX_QUEUE_FINDINGS = 50
+
+_PATIENT_REVIEW_FIELDS = (
+    "age",
+    "weight",
+    "height",
+    "sex",
+    "pregnant",
+    "lactating",
+    "conditions",
+    "current_medications",
+    "allergies",
+    "renal_function",
+    "creatinine",
+    "gfr",
+    "renal_stage",
+    "hepatic_function",
+    "child_pugh",
+    "previous_adverse_reactions",
+)
+
+
+def _review_package(job: AnalysisJob, reviewer_id: str) -> Dict[str, Any]:
+    """Conteúdo clínico de um caso pendente, para o revisor decidir."""
+    state: Dict[str, Any] = dict(job.state or {})
+    payload: Dict[str, Any] = dict(job.payload or {})
+    patient = state.get("patient_data") or payload.get("patient_data") or {}
+    created_at = job.created_at
+    waiting_seconds = None
+    if created_at is not None:
+        reference = (
+            datetime.now(timezone.utc) if created_at.tzinfo else datetime.utcnow()
+        )
+        waiting_seconds = max(0, int((reference - created_at).total_seconds()))
+
+    return {
+        "session_id": job.session_id,
+        "job_id": str(job.id),
+        "triage_id": str(job.triage_id) if job.triage_id else None,
+        "requested_by": job.user_id,
+        "submitted_by_me": bool(job.user_id) and job.user_id == reviewer_id,
+        "created_at": created_at.isoformat() if created_at else None,
+        "waiting_seconds": waiting_seconds,
+        "medication": payload.get("medication") or state.get("medication_text"),
+        "notes": payload.get("notes"),
+        "patient": {
+            key: patient.get(key) for key in _PATIENT_REVIEW_FIELDS if key in patient
+        },
+        "risk_level": serialize_risk_level(state.get("risk_level")),
+        "risk_score": state.get("risk_score"),
+        "confidence_score": state.get("confidence_score"),
+        "partial_analysis": bool(
+            (state.get("analysis_metadata") or {}).get("partial_analysis")
+        ),
+        "escalation_reasons": list(state.get("escalation_reasons") or []),
+        "interactions": list(state.get("interactions") or [])[:MAX_QUEUE_FINDINGS],
+        "contraindications": list(state.get("contraindications") or [])[
+            :MAX_QUEUE_FINDINGS
+        ],
+        "structured_recommendations": state.get("structured_recommendations") or None,
+    }
+
+
+@router.get("/hitl/queue")
+@limiter.limit("30/minute")
+async def hitl_review_queue(
+    request: Request,
+    page: int = Query(1, ge=1, le=100_000),
+    # Teto de 25: a lista de sessões exibidas precisa caber inteira no registro
+    # de auditoria (audit_logs.details, 2000 caracteres).
+    per_page: int = Query(20, ge=1, le=25),
+    current_user: str = Depends(can_approve_analysis),
+) -> Dict[str, Any]:
+    """
+    Fila de revisão humana: TODOS os casos aguardando revisão, com o conteúdo
+    clínico necessário para decidir.
+
+    **Acesso**: apenas papéis com ``analysis:approve`` (farmacêutico, médico,
+    admin). É a única rota em que um usuário lê a análise de outro — e somente
+    enquanto ela está ``awaiting_review``. Cada leitura gera evento de auditoria
+    com os casos exibidos.
+
+    Antes desta rota a tela de revisão listava ``/triages`` (só os casos do
+    próprio usuário) e ``/status`` responde 403 para não-donos: um caso crítico
+    enviado por outra pessoa nunca chegava a um revisor.
+
+    Ordenação: risco (crítico primeiro) e, dentro do risco, o mais antigo.
+    """
+    if not get_settings().enable_hitl:
+        raise HTTPException(status_code=410, detail="HITL is disabled")
+
+    try:
+        risk = AnalysisJob.state["risk_level"].as_string()
+        risk_rank = case(
+            (risk == "critical", 0),
+            (risk == "high", 1),
+            (risk == "medium", 2),
+            (risk == "low", 3),
+            else_=4,
+        )
+        with get_db_context() as db:
+            query = db.query(AnalysisJob).filter(
+                AnalysisJob.status == "awaiting_review",
+                AnalysisJob.is_deleted.isnot(True),
+            )
+            total = query.count()
+            jobs = (
+                query.order_by(risk_rank, AnalysisJob.created_at.asc())
+                .offset((page - 1) * per_page)
+                .limit(per_page)
+                .all()
+            )
+            items = [_review_package(job, current_user) for job in jobs]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to load HITL review queue")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+    # LGPD: leitura de dados clínicos de terceiros é sempre rastreável.
+    await audit_logger.log(
+        AuditEventType.DATA_READ,
+        "hitl_queue_viewed",
+        user_id=current_user,
+        resource_type="hitl_queue",
+        details={
+            "sessions": [item["session_id"] for item in items],
+            "others": sum(1 for item in items if not item["submitted_by_me"]),
+            "page": page,
+        },
+    )
+
+    return {"total": total, "page": page, "per_page": per_page, "items": items}
 
 
 @router.get("/triages", response_model=TriageListResponse)

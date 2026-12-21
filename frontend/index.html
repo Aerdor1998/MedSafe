@@ -970,7 +970,7 @@
                     <div class="mb-6 flex items-center justify-between gap-3 flex-wrap">
                         <div>
                             <h2 class="text-xl font-bold text-slate-100">Revisão Humana (HITL)</h2>
-                            <p class="text-sm text-slate-400 mt-1">Análises de alto risco aguardando decisão do profissional de saúde.</p>
+                            <p class="text-sm text-slate-400 mt-1">Todas as análises aguardando decisão de um revisor habilitado, das mais graves para as mais antigas.</p>
                         </div>
                         <button onclick="loadHitlQueue()" class="btn-ghost px-4 py-2 rounded-xl text-sm flex items-center gap-2">
                             <i class="fas fa-rotate text-xs" aria-hidden="true"></i> Atualizar
@@ -1655,6 +1655,45 @@
             return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
         }
 
+        const HITL_RISK = {
+            critical: { label: 'Crítico', cls: 'bg-red-500/10 text-red-500' },
+            high:     { label: 'Alto',    cls: 'bg-brand-rose/10 text-brand-rose' },
+            medium:   { label: 'Moderado', cls: 'bg-brand-amber/10 text-brand-amber' },
+            low:      { label: 'Baixo',   cls: 'bg-brand-emerald/10 text-brand-emerald' },
+            unknown:  { label: 'Indeterminado', cls: 'bg-slate-500/10 text-slate-400' }
+        };
+
+        function hitlWaiting(seconds) {
+            if (typeof seconds !== 'number') return '';
+            if (seconds < 3600) return `há ${Math.max(1, Math.round(seconds / 60))} min`;
+            if (seconds < 86400) return `há ${Math.round(seconds / 3600)} h`;
+            return `há ${Math.round(seconds / 86400)} d`;
+        }
+
+        function hitlList(values) {
+            return (Array.isArray(values) ? values : []).map(v => escapeHtml(v)).join(', ');
+        }
+
+        function hitlFindings(title, items) {
+            if (!Array.isArray(items) || items.length === 0) return '';
+            const rows = items.map(it => {
+                const sev = HITL_RISK[String(it.severity || '').toLowerCase()] || HITL_RISK.unknown;
+                const head = it.drug1 || it.drug2
+                    ? `${escapeHtml(it.drug1 || '?')} + ${escapeHtml(it.drug2 || '?')}`
+                    : escapeHtml(it.type || 'Achado');
+                const desc = escapeHtml(translateInteraction(String(it.description || '')));
+                return `<div role="listitem" class="text-[12px] text-slate-300 leading-relaxed">
+                            <span class="inline-block px-1.5 py-0.5 rounded text-[9px] uppercase font-bold mr-1.5 ${sev.cls}">${sev.label}</span>
+                            <b>${head}</b>${desc ? ` — ${desc}` : ''}
+                        </div>`;
+            }).join('');
+            return `<div class="mt-3"><p class="text-[10px] uppercase tracking-wide text-slate-500 font-semibold mb-1">${title} (${items.length})</p><div role="list" class="space-y-1.5">${rows}</div></div>`;
+        }
+
+        // Fila de revisão: TODOS os casos pendentes (rota /hitl/queue, restrita a
+        // quem pode aprovar), com o conteúdo clínico para decidir. Antes a tela
+        // lia /triages — só os casos do próprio usuário, sem risco nem achados —
+        // e um caso crítico de outra pessoa nunca chegava a um revisor.
         async function loadHitlQueue() {
             const list = document.getElementById('hitl-list');
             const empty = document.getElementById('hitl-empty');
@@ -1663,27 +1702,63 @@
             empty.classList.add('hidden');
             list.innerHTML = '<li class="text-sm text-slate-400 py-4"><i class="fas fa-spinner fa-spin mr-2" aria-hidden="true"></i>Carregando fila…</li>';
             try {
-                const resp = await Auth.fetch(`${API_URL}/api/v2/triages?status=awaiting_review&per_page=20`, { method: 'GET' });
+                const resp = await Auth.fetch(`${API_URL}/api/v2/hitl/queue?per_page=20`, { method: 'GET' });
+                if (resp.status === 403) {
+                    list.innerHTML = '';
+                    errEl.textContent = 'Seu perfil não tem permissão para revisar análises (farmacêutico, médico ou administrador).';
+                    errEl.classList.remove('hidden');
+                    return;
+                }
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const data = await resp.json();
-                const items = (data.triages || []).filter(t => t.session_id);
+                const items = (data.items || []).filter(t => t.session_id);
                 const badge = document.getElementById('hitl-count');
-                badge.textContent = items.length;
+                badge.textContent = data.total ?? items.length;
                 badge.classList.toggle('hidden', items.length === 0);
                 list.innerHTML = '';
                 empty.classList.toggle('hidden', items.length > 0);
                 items.forEach(t => {
                     const li = document.createElement('li');
                     li.className = 'glass-card rounded-2xl p-4';
-                    const meds = (t.meds_in_use || []).map(escapeHtml).join(', ') || '—';
+                    const risk = HITL_RISK[String(t.risk_level || '').toLowerCase()] || HITL_RISK.unknown;
+                    const p = t.patient || {};
                     const when = escapeHtml((t.created_at || '').slice(0, 16).replace('T', ' '));
+                    const sexLabel = p.sex === 'M' ? 'masculino' : (p.sex === 'F' ? 'feminino' : null);
+                    const facts = [
+                        (p.age === null || p.age === undefined) ? 'idade não informada' : `${escapeHtml(p.age)} anos`,
+                        sexLabel,
+                        p.weight ? `${escapeHtml(p.weight)} kg` : null,
+                        p.pregnant ? 'GESTANTE' : null,
+                        p.lactating ? 'LACTANTE' : null
+                    ].filter(Boolean).join(' · ');
+                    const line = (label, values) => {
+                        const text = hitlList(values);
+                        return text ? `<p class="text-[12px] text-slate-400"><span class="text-slate-500">${label}:</span> ${text}</p>` : '';
+                    };
+                    // <div role="listitem"> e não <li>: cada cartão já é um <li> de
+                    // #hitl-list; <li> aninhado quebraria a contagem de cartões.
+                    const reasons = (t.escalation_reasons || []).map(r => `<div role="listitem">• ${escapeHtml(r)}</div>`).join('');
+                    const sr = t.structured_recommendations || {};
+                    const actions = hitlList(sr.immediate_actions);
                     li.innerHTML = `
                         <div class="flex flex-wrap items-center gap-2 text-sm text-slate-200">
-                            <span class="font-semibold"><i class="fas fa-pills text-xs mr-1.5" aria-hidden="true"></i>${meds}</span>
-                            <span class="text-slate-400 text-xs">· ${t.age ?? '?'} anos${t.weight ? ` · ${t.weight} kg` : ''}</span>
-                            <span class="ml-auto text-[10px] text-slate-500 font-mono">${when}</span>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${risk.cls}">${risk.label}</span>
+                            <span class="font-semibold"><i class="fas fa-pills text-xs mr-1.5" aria-hidden="true"></i>${escapeHtml(t.medication || '—')}</span>
+                            ${t.partial_analysis ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-brand-amber/10 text-brand-amber">ANÁLISE PARCIAL</span>' : ''}
+                            ${t.submitted_by_me ? '<span class="px-2 py-0.5 rounded-full text-[10px] bg-slate-500/10 text-slate-400">enviado por você</span>' : ''}
+                            <span class="ml-auto text-[10px] text-slate-500 font-mono">${when} · ${escapeHtml(hitlWaiting(t.waiting_seconds))}</span>
                         </div>
-                        <textarea class="hitl-notes w-full mt-3 rounded-xl bg-surface-600/40 border border-white/5 text-sm text-slate-200 p-3" rows="2" placeholder="Notas do revisor (opcional)"></textarea>
+                        <div class="mt-2 space-y-0.5">
+                            <p class="text-[12px] text-slate-300">${facts}</p>
+                            ${line('Em uso', p.current_medications)}
+                            ${line('Condições', p.conditions)}
+                            ${line('Alergias', p.allergies)}
+                        </div>
+                        ${reasons ? `<div class="mt-3"><p class="text-[10px] uppercase tracking-wide text-slate-500 font-semibold mb-1">Motivos da revisão</p><div role="list" class="text-[12px] text-slate-300 space-y-0.5">${reasons}</div></div>` : ''}
+                        ${hitlFindings('Contraindicações', t.contraindications)}
+                        ${hitlFindings('Interações', t.interactions)}
+                        ${sr.header ? `<p class="mt-3 text-[12px] text-slate-400"><span class="text-slate-500">Recomendação automática:</span> ${escapeHtml(sr.header)}${actions ? ` — ${actions}` : ''}</p>` : ''}
+                        <textarea class="hitl-notes w-full mt-3 rounded-xl bg-surface-600/40 border border-white/5 text-sm text-slate-200 p-3" rows="2" maxlength="2000" aria-label="Notas do revisor" placeholder="Notas do revisor (opcional)"></textarea>
                         <div class="flex gap-2 mt-3">
                             <button class="btn-ghost flex-1 py-2.5 rounded-xl text-sm" onclick="hitlDecide(this, '${escapeHtml(t.session_id)}', false)"><i class="fas fa-xmark mr-1.5" aria-hidden="true"></i>Rejeitar</button>
                             <button class="btn-primary flex-1 py-2.5 rounded-xl text-sm" onclick="hitlDecide(this, '${escapeHtml(t.session_id)}', true)"><i class="fas fa-check mr-1.5" aria-hidden="true"></i>Aprovar</button>
