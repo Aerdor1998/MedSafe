@@ -43,6 +43,39 @@ from .patient_safety_rules import (
 logger = logging.getLogger(__name__)
 
 
+class InteractionBaseUnavailable(RuntimeError):
+    """A base de interações (CSV) não pôde ser lida — resultado seria um falso 'nada'."""
+
+
+_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+# Rótulos gravados na tabela drug_interactions (PT/EN) -> vocabulário do sistema.
+DB_SEVERITY_ALIASES = {
+    "critical": "critical",
+    "critica": "critical",
+    "critico": "critical",
+    "contraindicada": "critical",
+    "contraindicado": "critical",
+    "high": "high",
+    "alta": "high",
+    "alto": "high",
+    "grave": "high",
+    "major": "high",
+    "severe": "high",
+    "medium": "medium",
+    "moderate": "medium",
+    "moderada": "medium",
+    "moderado": "medium",
+    "media": "medium",
+    "medio": "medium",
+    "low": "low",
+    "baixa": "low",
+    "baixo": "low",
+    "leve": "low",
+    "minor": "low",
+}
+
+
 class DrugInteractionService:
     """Serviço para buscar e analisar interações medicamentosas"""
 
@@ -599,16 +632,19 @@ class DrugInteractionService:
             logger.info("   No other medications to check for interactions")
             return []
 
-        # 0) Fast path: DB lookup (if drug_interactions table is populated)
+        # 0) DB lookup (se a tabela drug_interactions estiver populada).
+        # NÃO encerra a busca: antes, um acerto no banco para o par A–B devolvia
+        # só ele e escondia as interações do CSV para os pares A–C, A–D...
+        db_results: List[Dict[str, Any]] = []
         try:
             db_results = self._find_interactions_db(
                 drug_normalized, other_normalized_map
             )
             if db_results:
                 logger.info(f"DB interactions found: {len(db_results)}")
-                return db_results
         except Exception as e:
             logger.debug(f"DB lookup skipped/fallback to CSV: {e}")
+        db_pairs = {frozenset((i.get("drug1"), i.get("drug2"))) for i in db_results}
 
         # 1) Fallback: Buscar interações no CSV com filtro rápido
         try:
@@ -650,6 +686,9 @@ class DrugInteractionService:
                             drug_normalized == drug2_normalized
                             and other_norm == drug1_normalized
                         ):
+                            # Par já devolvido pelo banco: não duplicar
+                            if frozenset((drug_normalized, other_norm)) in db_pairs:
+                                break
                             interaction_data = {
                                 "drug1": row["Drug 1"],
                                 "drug2": row["Drug 2"],
@@ -676,9 +715,22 @@ class DrugInteractionService:
                 )
 
         except Exception as e:
-            logger.error(f"Erro ao buscar interações: {e}")
+            # FAIL-SAFE: base ilegível/ausente NÃO é "nenhuma interação". Antes o
+            # erro era só logado e a função devolvia [] — com o CSV fora do
+            # container, toda análise saía sem interações e "saudável".
+            logger.error("Base de interações indisponível: %s", type(e).__name__)
+            raise InteractionBaseUnavailable(
+                "Base de interações medicamentosas indisponível"
+            ) from e
 
-        return interactions
+        return db_results + interactions
+
+    def interaction_base_available(self) -> bool:
+        """True se o arquivo da base de interações existe e não está vazio."""
+        try:
+            return self.db_path.is_file() and self.db_path.stat().st_size > 0
+        except OSError:
+            return False
 
     def _find_interactions_db(
         self, drug_norm: str, other_map: Dict[str, str]
@@ -714,14 +766,35 @@ class DrugInteractionService:
                         "drug1": drug_norm,
                         "drug2": other_norm,
                         "description": desc,
-                        "severity": row.severity
-                        or self._classify_severity(desc, drug_norm, other_norm),
+                        "severity": self._db_severity(
+                            row.severity, desc, drug_norm, other_norm
+                        ),
                         "category": row.interaction_type or "DrugInteractionDB",
                         "source": row.source or "db",
                     }
                 )
 
         return interactions
+
+    def _db_severity(
+        self, stored: Optional[str], description: str, drug_a: str, drug_b: str
+    ) -> str:
+        """Severidade de uma linha do banco no vocabulário do sistema.
+
+        Os scripts de carga gravam rótulos em português ("grave", "crítica",
+        "moderada"...). Todo o resto do sistema compara com
+        critical/high/medium/low: um "grave" valia ZERO na ordenação e o risco
+        geral saía "low". Rótulo desconhecido nunca rebaixa: usa o maior entre o
+        mapeado e o classificado pela descrição.
+        """
+        mapped = DB_SEVERITY_ALIASES.get(fold(stored)) if stored else None
+        if mapped is None:
+            # Sem rótulo reconhecível: descrição decide, com piso "medium".
+            mapped = "medium"
+        if not (description or "").strip():
+            return mapped  # nada para classificar: vale o rótulo gravado
+        classified = self._classify_severity(description, drug_a, drug_b)
+        return max((mapped, classified), key=lambda level: _SEVERITY_RANK.get(level, 1))
 
     async def find_interactions_with_fallback(
         self, drug_name: str, other_drugs: List[str]

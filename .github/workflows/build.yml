@@ -105,15 +105,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       security-events: write
+      packages: read
 
     steps:
+      # Versão fixa da imagem oficial (mesma do ci.yml). A action estava em
+      # @master — referência mutável — e seu instalador falha no runner.
+      # Credenciais: o pacote do GHCR pode ser privado.
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ needs.build-and-push.outputs.image_name }}@${{ needs.build-and-push.outputs.image_digest }}
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-          severity: 'CRITICAL,HIGH'
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ needs.build-and-push.outputs.image_name }}@${{ needs.build-and-push.outputs.image_digest }}
+        run: |
+          docker run --rm \
+            -e TRIVY_USERNAME -e TRIVY_PASSWORD \
+            -v "$PWD:/out" \
+            aquasec/trivy:0.65.0 image \
+              --format sarif --output /out/trivy-results.sarif \
+              --severity CRITICAL,HIGH --ignore-unfixed "$IMAGE_REF"
 
       - name: Upload Trivy scan results
         uses: github/codeql-action/upload-sarif@v3

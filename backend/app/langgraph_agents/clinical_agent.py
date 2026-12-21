@@ -26,7 +26,11 @@ from ..services.clinical_rules import (
     get_rules_engine,
     pending_review_recommendations,
 )
-from ..services.drug_interactions import get_interaction_service, normalize_drug_name
+from ..services.drug_interactions import (
+    InteractionBaseUnavailable,
+    get_interaction_service,
+    normalize_drug_name,
+)
 from ..services.patient_safety_rules import (
     clean_drug_term,
     split_medications,
@@ -36,6 +40,10 @@ from .base_agent import BaseAgent
 from .state import MedSafeState, RiskLevel
 
 logger = logging.getLogger(__name__)
+
+
+# Marcador em sources_used quando o CSV de interações não pôde ser lido.
+INTERACTION_BASE_UNAVAILABLE = "interaction_base_unavailable"
 
 
 class ClinicalAgent(BaseAgent):
@@ -117,6 +125,8 @@ Seja minucioso, preciso e baseado em evidências.
         # True quando a própria análise determinística quebrou (ex.: banco fora
         # durante a busca de interações). Nesse caso NÃO há resultado confiável.
         analysis_failed = False
+        # True quando o CSV de interações não pôde ser lido nesta análise.
+        interaction_base_down = False
 
         # Analysis metadata for observability
         analysis_metadata = {
@@ -158,6 +168,7 @@ Seja minucioso, preciso e baseado em evidências.
                 medication_text, patient_data
             )
             analysis_metadata["sources_used"] = sources_used
+            interaction_base_down = INTERACTION_BASE_UNAVAILABLE in sources_used
 
             # Assess evidence quality for low-evidence marker
             evidence_quality = self._assess_evidence_quality(interactions, sources_used)
@@ -242,6 +253,17 @@ Seja minucioso, preciso e baseado em evidências.
                 logger.warning(
                     "⚠️ HITL por medicamento não identificado (%d item(ns))",
                     len(unidentified),
+                )
+
+            # Step 5b': base de interações indisponível — "nenhuma interação"
+            # não significa nada sem a base.
+            if interaction_base_down:
+                needs_escalation = True
+                analysis_metadata["partial_analysis"] = True
+                escalation_reasons.append(
+                    "Base de interações medicamentosas indisponível: apenas as "
+                    "regras críticas curadas foram aplicadas. Revisão humana "
+                    "obrigatória."
                 )
 
             # Step 5c: alergia que o sistema não reconheceu como fármaco/classe
@@ -371,7 +393,7 @@ Seja minucioso, preciso e baseado em evidências.
         # Análise parcial ou pendente de revisão com risco "baixo": o template
         # padrão diz "Pode ser prescrito normalmente", o que contradiz a
         # exigência de revisão humana. Troca por orientação neutra.
-        partial = llm_failed or analysis_failed
+        partial = llm_failed or analysis_failed or interaction_base_down
         if (partial or recommendations.get("escalation_needed")) and (
             risk_level == RiskLevel.LOW
         ):
@@ -403,9 +425,7 @@ Seja minucioso, preciso e baseado em evidências.
             ),
             "dosage_adjustments": recommendations.get("dosage_adjustments", []),
             "adverse_reactions": recommendations.get("adverse_reactions", []),
-            "status": (
-                "analyzed_partial" if (llm_failed or analysis_failed) else "analyzed"
-            ),
+            "status": ("analyzed_partial" if partial else "analyzed"),
             # New structured recommendations
             "structured_recommendations": recommendations.get("structured", {}),
             # Escalation info for SafetyAgent/HITL
@@ -669,9 +689,16 @@ Seja minucioso, preciso e baseado em evidências.
 
         # 1) CSV local (rápido) - check each medication
         for drug in medications_to_check:
-            csv_interactions = self.interaction_service.find_interactions(
-                drug_name=drug, other_drugs=_others_for(drug)
-            )
+            try:
+                csv_interactions = self.interaction_service.find_interactions(
+                    drug_name=drug, other_drugs=_others_for(drug)
+                )
+            except InteractionBaseUnavailable:
+                # Segue para as regras curadas (pares críticos), mas registra a
+                # indisponibilidade: process() exige revisão humana.
+                if INTERACTION_BASE_UNAVAILABLE not in sources_used:
+                    sources_used.append(INTERACTION_BASE_UNAVAILABLE)
+                csv_interactions = []
             if csv_interactions:
                 for i in csv_interactions:
                     i["source"] = "csv"

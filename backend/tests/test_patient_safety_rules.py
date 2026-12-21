@@ -233,3 +233,62 @@ class TestServiceIntegration:
 
     def test_negative_control(self, service):
         assert self._types(service, "dipirona", age=40) == {}
+
+
+class TestInteractionBaseFailSafe:
+    """Base de interações ausente nunca é 'nenhuma interação'."""
+
+    def test_missing_csv_raises_instead_of_returning_empty(self, tmp_path):
+        from backend.app.services.drug_interactions import InteractionBaseUnavailable
+
+        service = get_interaction_service()
+        original = service.db_path
+        service.db_path = tmp_path / "nao-existe.csv"
+        try:
+            assert service.interaction_base_available() is False
+            with pytest.raises(InteractionBaseUnavailable):
+                service.find_interactions("varfarina", ["AAS"])
+        finally:
+            service.db_path = original
+
+        assert service.interaction_base_available() is True
+
+    @pytest.mark.parametrize(
+        "stored,description,expected",
+        [
+            ("grave", "", "high"),
+            ("crítica", "", "critical"),
+            ("moderada", "", "medium"),
+            ("leve", "", "low"),
+            # rótulo desconhecido: nunca abaixo de "medium"
+            ("???", "", "medium"),
+            (None, "", "medium"),
+            # a descrição pode ELEVAR, o rótulo nunca rebaixa
+            ("leve", "A may increase the anticoagulant activities of B.", "critical"),
+        ],
+    )
+    def test_database_severity_labels_are_normalized(
+        self, stored, description, expected
+    ):
+        service = get_interaction_service()
+
+        assert service._db_severity(stored, description, "a", "b") == expected
+
+
+def test_worker_refuses_to_start_in_production_without_interaction_base(tmp_path):
+    from types import SimpleNamespace
+
+    from backend.app.workers import analysis_worker
+
+    service = get_interaction_service()
+    original = service.db_path
+    service.db_path = tmp_path / "ausente.csv"
+    try:
+        with pytest.raises(SystemExit):
+            analysis_worker._ensure_interaction_base(
+                SimpleNamespace(is_production=True)
+            )
+        # fora de produção: apenas avisa
+        analysis_worker._ensure_interaction_base(SimpleNamespace(is_production=False))
+    finally:
+        service.db_path = original

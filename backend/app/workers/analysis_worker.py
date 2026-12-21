@@ -481,6 +481,24 @@ def _get_claim_function():
         return _claim_next_job
 
 
+def _ensure_interaction_base(settings) -> None:
+    """Falha no boot, em produção, se a base de interações não estiver disponível.
+
+    A base chega ao container pela imagem (COPY) ou pelo bind mount ./data. Sem
+    ela o worker ficava "healthy" e toda análise dependia só das regras curadas.
+    """
+    from ..services.drug_interactions import get_interaction_service
+
+    service = get_interaction_service()
+    if service.interaction_base_available():
+        return
+    message = f"Base de interações ausente ou vazia: {service.db_path}"
+    if getattr(settings, "is_production", False):
+        logger.critical("%s — worker não inicia em produção sem ela", message)
+        raise SystemExit(1)
+    logger.warning("%s — análises exigirão revisão humana", message)
+
+
 async def main() -> None:
     from ..config import settings
     from ..utils.error_tracking import setup_error_tracking
@@ -491,6 +509,8 @@ async def main() -> None:
     # neste processo que todo o pipeline clínico roda.
     setup_logging(log_level=settings.log_level, log_file=None)
     setup_error_tracking(settings)
+
+    _ensure_interaction_base(settings)
 
     poll_interval = float(os.getenv("MEDSAFE_WORKER_POLL_INTERVAL", "1.0"))
     idle_sleep = max(0.2, min(poll_interval, 10.0))

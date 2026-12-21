@@ -21,7 +21,12 @@ secrets.*
 
 # Dados, logs e artefatos de runtime
 logs/
-data/
+# data/* (e não data/): excluir o diretório inteiro impede a exceção abaixo.
+data/*
+# A base de interações VAI na imagem: sem ela o pipeline clínico só enxerga as
+# regras curadas. Antes chegava apenas pelo bind mount ./data — uma imagem
+# rodada fora do checkout ficava sem base e "saudável".
+!data/db_drug_interactions.csv
 backups/
 evals/results/
 *.dump
