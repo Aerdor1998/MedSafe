@@ -93,8 +93,15 @@ migrate:
 	@echo "🗄️  Executando migrações..."
 	cd backend && alembic upgrade head
 
+# DESTRUTIVO: apaga os volumes do stack de DESENVOLVIMENTO (projeto Compose
+# "medsafe-dev"). Exige confirmação digitada e se recusa a rodar se o .env for
+# de produção.
 db-reset:
-	@echo "⚠️  Resetando banco de dados..."
+	@if grep -qiE '^ENVIRONMENT=production' .env 2>/dev/null; then \
+		echo "❌ .env é de produção — db-reset é só para desenvolvimento."; exit 1; \
+	fi
+	@printf "⚠️  Isto APAGA o banco de desenvolvimento. Digite 'apagar' para continuar: "; \
+	read answer; [ "$$answer" = "apagar" ] || { echo "Cancelado."; exit 1; }
 	docker-compose -f $(COMPOSE_FILE) down -v
 	docker-compose -f $(COMPOSE_FILE) up -d db
 	@echo "⏳ Aguardando banco inicializar..."

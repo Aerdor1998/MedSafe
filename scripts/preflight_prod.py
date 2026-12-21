@@ -8,7 +8,10 @@ placeholder usage, required secret files, YAML syntax, and Docker Compose struct
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +26,53 @@ SECRET_MINIMUMS = {
     "REDIS_PASSWORD": 16,
     "GRAFANA_PASSWORD": 16,
 }
+
+
+# Segredos que são interpolados crus em URLs (postgresql://, redis://) e na
+# linha de comando do redis-server: caracteres reservados quebram a conexão.
+URL_EMBEDDED_SECRETS = ("POSTGRES_PASSWORD", "REDIS_PASSWORD")
+URL_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._~\-]")
+
+# Quem precisa LER cada secret dentro dos containers (bind mount preserva dono e
+# modo do host): API = uid 1000; Prometheus e Alertmanager = uid/gid 65534.
+SECRET_READERS = {
+    "secrets/prometheus/metrics_auth_token": (1000, 65534),
+    "secrets/alertmanager/discord_webhook_url": (65534,),
+}
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """SafeLoader que entende as tags de merge do Compose (!override, !reset)."""
+
+
+def _compose_tag(loader: yaml.Loader, _suffix: str, node: yaml.Node):
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    return loader.construct_scalar(node)
+
+
+_ComposeLoader.add_multi_constructor("!", _compose_tag)
+
+
+def weak_secret(value: str) -> bool:
+    """True para segredos triviais: poucos caracteres distintos ou sequência repetida."""
+    if len(set(value)) < 8:
+        return True
+    lowered = value.lower()
+    return any(marker in lowered for marker in ("change_me", "changeme", "password"))
+
+
+def readable_by(path: Path, uid: int) -> bool:
+    """O arquivo pode ser lido por um processo com este uid/gid (sem privilégio)?"""
+    info = path.stat()
+    mode = info.st_mode
+    if info.st_uid == uid:
+        return bool(mode & stat.S_IRUSR)
+    if info.st_gid == uid:
+        return bool(mode & stat.S_IRGRP)
+    return bool(mode & stat.S_IROTH)
 
 
 def load_env(path: Path) -> dict[str, str]:
@@ -50,6 +100,22 @@ def validate(args: argparse.Namespace) -> tuple[list[str], list[str]]:
         value = env.get(key, "")
         if len(value) < minimum:
             errors.append(f"{key} ausente ou menor que {minimum} caracteres")
+        elif weak_secret(value):
+            errors.append(f"{key} é trivial (poucos caracteres distintos/placeholder)")
+
+    for key in URL_EMBEDDED_SECRETS:
+        if URL_UNSAFE_CHARS.search(env.get(key, "")):
+            errors.append(
+                f"{key} contém caracteres reservados de URL; use apenas "
+                "letras, dígitos, '.', '_', '~' e '-' (ex.: secrets.token_urlsafe)"
+            )
+
+    if env.get("ENVIRONMENT", "").lower() != "production":
+        errors.append("ENVIRONMENT deve ser 'production'")
+    if env.get("DEBUG", "false").lower() in {"1", "true", "yes"}:
+        errors.append("DEBUG deve ser false em produção")
+    if env.get("ALLOW_ANONYMOUS_ANALYSIS", "false").lower() in {"1", "true", "yes"}:
+        errors.append("ALLOW_ANONYMOUS_ANALYSIS deve ser false em produção")
 
     initial_password = env.get("ADMIN_INITIAL_PASSWORD", "")
     if args.first_deploy and len(initial_password) < 12:
@@ -58,8 +124,16 @@ def validate(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     origins = env.get("ALLOWED_ORIGINS", "")
     hosts = env.get("ALLOWED_HOSTS", "")
     placeholder_markers = ("seudominio", "yourdomain", "example.com")
-    if not origins.startswith("https://") or "*" in origins:
-        errors.append("ALLOWED_ORIGINS deve usar HTTPS e não pode conter wildcard")
+    origin_list = [item.strip() for item in origins.split(",") if item.strip()]
+    if (
+        not origin_list
+        or "*" in origins
+        or any(not origin.startswith("https://") for origin in origin_list)
+    ):
+        errors.append(
+            "ALLOWED_ORIGINS deve listar apenas origens HTTPS, sem wildcard "
+            "(todas as entradas são verificadas)"
+        )
     if not hosts or "*" in hosts:
         errors.append("ALLOWED_HOSTS deve listar hostnames explícitos")
     if any(
@@ -79,6 +153,21 @@ def validate(args: argparse.Namespace) -> tuple[list[str], list[str]]:
             length = 0
         if length < 32:
             errors.append(f"secret {name} ausente ou vazio: {path.relative_to(ROOT)}")
+            continue
+        # chmod 600 (como o runbook antigo mandava) deixa o arquivo ilegível
+        # para o Prometheus/Alertmanager, que rodam como uid 65534 — e os
+        # healthchecks continuavam verdes.
+        relative = str(path.relative_to(ROOT))
+        unreadable = [
+            uid
+            for uid in SECRET_READERS.get(relative, ())
+            if not readable_by(path, uid)
+        ]
+        if unreadable and os.name == "posix":
+            errors.append(
+                f"secret {name} não é legível pelo(s) uid(s) {unreadable} dos "
+                f"containers: ajuste dono/modo de {relative} (ver RUNBOOK §1)"
+            )
 
     for relative_path in (
         "docker-compose.prod.yml",
@@ -87,7 +176,11 @@ def validate(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     ):
         path = ROOT / relative_path
         try:
-            yaml.safe_load(path.read_text(encoding="utf-8"))
+            # Loader próprio: o compose de produção usa a tag de merge
+            # `!override`, que o safe_load rejeita — o preflight NUNCA passava.
+            yaml.load(  # nosec B506 - _ComposeLoader deriva de SafeLoader
+                path.read_text(encoding="utf-8"), Loader=_ComposeLoader
+            )
         except (OSError, yaml.YAMLError) as exc:
             errors.append(f"YAML inválido em {relative_path}: {type(exc).__name__}")
 
@@ -102,14 +195,27 @@ def validate(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     docker = shutil.which("docker")
     if docker:
         result = subprocess.run(
-            [docker, "compose", "-f", "docker-compose.prod.yml", "config", "--quiet"],
+            [
+                docker,
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "docker-compose.prod.yml",
+                "config",
+                "--quiet",
+            ],
             cwd=ROOT,
             capture_output=True,
             text=True,
             check=False,
         )
         if result.returncode:
-            errors.append("docker compose config falhou; revise o .env e o compose")
+            # A mensagem do compose nomeia a variável/serviço com problema e não
+            # contém valores de segredos.
+            detail = (result.stderr or "").strip().splitlines()
+            hint = f": {detail[-1][:200]}" if detail else ""
+            errors.append(f"docker compose config falhou{hint}")
     else:
         warnings.append("Docker não encontrado; compose config não foi executado")
 

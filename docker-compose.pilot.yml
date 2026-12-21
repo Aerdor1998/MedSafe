@@ -20,6 +20,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on: !override
+      # O override substitui o bloco inteiro: sem repetir o migrate aqui, api e
+      # worker subiam num schema não migrado (o gate do prod era perdido).
+      migrate:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
       redis:
@@ -31,6 +35,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on: !override
+      # O override substitui o bloco inteiro: sem repetir o migrate aqui, api e
+      # worker subiam num schema não migrado (o gate do prod era perdido).
+      migrate:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
       redis:

@@ -75,9 +75,12 @@ groups:
 
       # Database Connection Pool Exhausted
       - alert: DatabaseConnectionPoolExhausted
+        # sum by(instance) + on(instance): pg_stat_activity_count tem rótulos
+        # (datname, state...) que pg_settings_max_connections não tem — a divisão
+        # um-para-um nunca casava e o alerta jamais dispararia.
         expr: |
-          pg_stat_activity_count{job="postgres", state="active"}
-          /
+          sum by (instance) (pg_stat_activity_count{job="postgres"})
+          / on (instance)
           pg_settings_max_connections{job="postgres"}
           > 0.8
         for: 5m
@@ -89,14 +92,16 @@ groups:
 
       # Slow queries
       - alert: SlowQueries
+        # A métrica é um gauge (duração da transação mais longa): rate() sobre
+        # gauge não tem significado. Alerta em transação aberta há > 5 min.
         expr: |
-          rate(pg_stat_activity_max_tx_duration{job="postgres"}[5m]) > 30
+          max(pg_stat_activity_max_tx_duration{job="postgres", state!="idle"}) > 300
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Slow database queries detected"
-          description: "Long running transactions detected"
+          summary: "Long-running database transaction"
+          description: "A transaction has been open for {{ $value | humanizeDuration }}"
 
   # ==========================================================================
   # Redis Alerts
@@ -115,10 +120,12 @@ groups:
 
       # Redis Memory High
       - alert: RedisMemoryHigh
+        # "> 0" filtra o caso sem maxmemory configurado (redis_memory_max_bytes=0):
+        # a divisão dava +Inf e o alerta ficava disparado para sempre.
         expr: |
           redis_memory_used_bytes{job="redis"}
           /
-          redis_memory_max_bytes{job="redis"}
+          (redis_memory_max_bytes{job="redis"} > 0)
           > 0.85
         for: 5m
         labels:
@@ -215,3 +222,58 @@ groups:
         annotations:
           summary: "Ollama probe is not being collected"
           description: "blackbox-exporter is not reporting probe_success for Ollama; OllamaDown cannot fire"
+
+  # ==========================================================================
+  # Pipeline de análise (fila, worker, revisão humana)
+  #
+  # Antes não havia NENHUM alerta aqui: com o worker parado a API continuava
+  # aceitando jobs, /healthz seguia "healthy" e ninguém era avisado.
+  # Os gauges vêm do banco a cada scrape (middleware/prometheus.py).
+  # ==========================================================================
+  - name: medsafe_pipeline
+    rules:
+      - alert: AnalysisQueueStalled
+        expr: medsafe_analysis_oldest_pending_seconds{job="medsafe-api"} > 900
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Analysis queue is not being consumed"
+          description: "Oldest pending analysis has waited {{ $value | humanizeDuration }} — check the worker container"
+
+      - alert: AnalysisJobsFailing
+        expr: delta(medsafe_analysis_jobs_failed_current{job="medsafe-api"}[30m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Analysis jobs are failing"
+          description: "{{ $value }} analysis jobs failed in the last 30 minutes"
+
+      - alert: CriticalCaseAwaitingReview
+        expr: medsafe_hitl_pending_by_risk{job="medsafe-api", risk_level="critical"} > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Critical case waiting for human review"
+          description: "{{ $value }} critical analysis(es) pending review for more than 1 hour"
+
+      - alert: APIUnhealthy
+        expr: medsafe_health_status{job="medsafe-api"} > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MedSafe API reports an unhealthy dependency"
+          description: "medsafe_health_status = {{ $value }} (1=degraded, 2=unhealthy)"
+
+      # Um exporter morto silencia DatabaseDown/RedisDown (as métricas somem).
+      - alert: ExporterDown
+        expr: up{job=~"postgres|redis"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Metrics exporter is down"
+          description: "Exporter {{ $labels.job }} is unreachable — its alerts are blind"

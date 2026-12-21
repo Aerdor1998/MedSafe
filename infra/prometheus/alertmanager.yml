@@ -31,11 +31,12 @@ route:
 
 inhibit_rules:
   # Se a API caiu inteira, não faz sentido acordar alguém com latência alta também
+  # (A versão anterior usava equal: ['alertname'] entre severidades: nenhum
+  # alerta existe com o mesmo nome em duas severidades, então nada era inibido.)
   - source_matchers:
-      - severity = "critical"
+      - alertname = "APIDown"
     target_matchers:
-      - severity = "warning"
-    equal: ['alertname']
+      - alertname =~ "HighLatencyP95|HighErrorRate|TooManyConnections|APIUnhealthy|AnalysisQueueStalled|AnalysisJobsFailing|CriticalCaseAwaitingReview"
 
 receivers:
   - name: 'default'
