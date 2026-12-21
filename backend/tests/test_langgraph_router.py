@@ -416,3 +416,75 @@ class TestAnalyzeAnonymousAuthGate:
         # failure (missing DB/orchestrator wiring in this bare-router test
         # app) is unrelated to the auth gate under test.
         assert response.status_code != 401
+
+
+class TestAnalyzeInputHardening:
+    """Payload clínico: nada é descartado em silêncio e há teto de tamanho."""
+
+    @pytest.fixture
+    def client(self):
+        from backend.app.routers.langgraph import router
+
+        app = FastAPI()
+        app.include_router(router)
+        return TestClient(app)
+
+    def test_unknown_patient_field_is_rejected_not_dropped(self, client):
+        """Campo com nome errado -> 422 (antes: análise sem os medicamentos)."""
+        payload = {
+            "medication": "Varfarina",
+            "patient_data": {"age": 70, "medications_in_use": ["AAS"]},
+        }
+        with _analysis_backend_mocked() as orchestrator:
+            response = client.post("/api/v2/analyze", json=payload)
+
+        assert response.status_code == 422
+        assert ("body", "patient_data", "medications_in_use") in _validation_locs(
+            response
+        )
+        orchestrator.create_analysis_job.assert_not_awaited()
+
+    def test_lists_are_trimmed_and_blank_items_removed(self, client):
+        payload = {
+            "medication": "  Varfarina  ",
+            "patient_data": {"current_medications": ["  AAS ", "", "   "]},
+        }
+        with _analysis_backend_mocked() as orchestrator:
+            response = client.post("/api/v2/analyze", json=payload)
+
+        assert response.status_code == 200
+        kwargs = orchestrator.create_analysis_job.await_args.kwargs
+        assert kwargs["medication"] == "Varfarina"
+        assert kwargs["patient_data"]["current_medications"] == ["AAS"]
+
+    @pytest.mark.parametrize(
+        "payload,loc",
+        [
+            (
+                {"medication": "x" * 201, "patient_data": {}},
+                ("body", "medication"),
+            ),
+            (
+                {"medication": "a", "patient_data": {}, "notes": "n" * 2001},
+                ("body", "notes"),
+            ),
+            (
+                {
+                    "medication": "a",
+                    "patient_data": {"current_medications": ["m"] * 51},
+                },
+                ("body", "patient_data", "current_medications"),
+            ),
+            (
+                {"medication": "a", "patient_data": {"allergies": ["z" * 201]}},
+                ("body", "patient_data", "allergies"),
+            ),
+        ],
+    )
+    def test_oversized_input_is_rejected(self, client, payload, loc):
+        with _analysis_backend_mocked() as orchestrator:
+            response = client.post("/api/v2/analyze", json=payload)
+
+        assert response.status_code == 422
+        assert loc in _validation_locs(response)
+        orchestrator.create_analysis_job.assert_not_awaited()

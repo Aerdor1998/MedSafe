@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..auth.jwt import get_current_user, get_optional_current_user
 from ..auth.rbac import can_approve_analysis
@@ -172,6 +172,35 @@ async def _find_existing_job_by_idempotency_key(
 # ============================================================================
 
 
+# Limites de entrada: o payload vai inteiro para o prompt do LLM e para colunas
+# JSON; sem teto, um único request pode estourar contexto, memória e latência.
+MAX_NAME_LENGTH = 200
+MAX_LIST_ITEMS = 50
+MAX_NOTES_LENGTH = 2000
+MAX_SESSION_ID_LENGTH = 64
+
+
+def _clean_string_list(values: Any) -> Any:
+    """Remove espaços/itens vazios e valida tamanho de listas clínicas."""
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        return values  # deixa o Pydantic reportar o tipo errado
+    cleaned = []
+    for item in values:
+        if not isinstance(item, str):
+            raise ValueError("list items must be strings")
+        item = item.strip()
+        if not item:
+            continue
+        if len(item) > MAX_NAME_LENGTH:
+            raise ValueError(f"list items must have at most {MAX_NAME_LENGTH} chars")
+        cleaned.append(item)
+    if len(cleaned) > MAX_LIST_ITEMS:
+        raise ValueError(f"list must have at most {MAX_LIST_ITEMS} items")
+    return cleaned
+
+
 class PatientData(BaseModel):
     """
     Patient information for analysis
@@ -180,7 +209,14 @@ class PatientData(BaseModel):
     - Added detailed renal/hepatic function parameters
     - Added demographic fields for dose calculation
     - Added lactation status
+
+    SAFETY: campos desconhecidos são rejeitados (422). Um nome de campo errado
+    (ex.: ``medications_in_use`` em vez de ``current_medications``) era
+    descartado em silêncio e a análise rodava sem os medicamentos em uso,
+    devolvendo "baixo risco" para uma prescrição com interação crítica.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     # Demographics
     age: Optional[int] = Field(None, ge=0, le=150, description="Patient age in years")
@@ -207,7 +243,7 @@ class PatientData(BaseModel):
 
     # Renal function (detailed)
     renal_function: Optional[str] = Field(
-        None, description="Renal function status (legacy)"
+        None, max_length=MAX_NAME_LENGTH, description="Renal function status (legacy)"
     )
     creatinine: Optional[float] = Field(
         None, ge=0, le=30, description="Serum creatinine (mg/dL)"
@@ -223,7 +259,9 @@ class PatientData(BaseModel):
 
     # Hepatic function (detailed)
     hepatic_function: Optional[str] = Field(
-        None, description="Hepatic function status (legacy)"
+        None,
+        max_length=MAX_NAME_LENGTH,
+        description="Hepatic function status (legacy)",
     )
     alt: Optional[float] = Field(None, ge=0, le=10000, description="ALT/TGP (U/L)")
     ast: Optional[float] = Field(None, ge=0, le=10000, description="AST/TGO (U/L)")
@@ -239,14 +277,39 @@ class PatientData(BaseModel):
         default_factory=list, description="Previous adverse drug reactions"
     )
 
+    @field_validator(
+        "conditions",
+        "current_medications",
+        "allergies",
+        "previous_adverse_reactions",
+        mode="before",
+    )
+    @classmethod
+    def _validate_lists(cls, value: Any) -> Any:
+        return _clean_string_list(value)
+
 
 class AnalyzeRequest(BaseModel):
     """Request model for drug analysis"""
 
-    medication: str = Field(..., min_length=1, description="Medication name to analyze")
+    # Extras no nível raiz continuam ignorados (contrato existente, ex.:
+    # ``model_override``); os campos clínicos obrigatórios já falham com 422.
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    medication: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_NAME_LENGTH,
+        description="Medication name to analyze",
+    )
     patient_data: PatientData = Field(..., description="Patient information")
-    user_id: Optional[str] = Field(None, description="User ID for tracking")
-    notes: Optional[str] = Field(None, description="Additional notes")
+    # Legado: aceito por compatibilidade e IGNORADO — a identidade vem do JWT.
+    user_id: Optional[str] = Field(
+        None, max_length=MAX_NAME_LENGTH, description="Ignored (identity from JWT)"
+    )
+    notes: Optional[str] = Field(
+        None, max_length=MAX_NOTES_LENGTH, description="Additional notes"
+    )
     save_to_db: bool = Field(True, description="Save triage and report to database")
 
 
