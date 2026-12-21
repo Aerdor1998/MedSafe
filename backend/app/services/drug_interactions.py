@@ -30,6 +30,15 @@ from .drug_identifier import IdentificationMethod, get_drug_identifier
 # Movido de agents/ para services/ para evitar circular import
 from .interaction_classifier import SeverityLevel, get_classifier_agent
 from .openfda_service import OpenFDAService
+from .patient_safety_rules import (
+    alert_matches,
+    allergy_contraindications,
+    clean_drug_term,
+    contains_term,
+    fold,
+    mentions_pregnancy,
+    population_contraindications,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -948,6 +957,7 @@ class DrugInteractionService:
         patient_conditions: List[str],
         allergies: List[str],
         pregnant: bool = False,
+        patient_data: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Analisar contraindicações baseado em condições do paciente
@@ -957,36 +967,42 @@ class DrugInteractionService:
             patient_conditions: Condições médicas do paciente
             allergies: Alergias conhecidas
             pregnant: Se o paciente está grávida (campo booleano do paciente)
+            patient_data: Dados completos do paciente (idade, função renal/
+                hepática...) para os alertas por população
 
         Returns:
             Lista de contraindicações identificadas
         """
         contraindications = []
-        drug_normalized = self._normalize_drug_name(drug_name)
+        drug_clean = clean_drug_term(drug_name)
+        drug_normalized = self._normalize_drug_name(drug_clean)
 
-        # Gravidez é um campo booleano do paciente (não uma condition string):
-        # verificar teratogênicos categoria X FDA via nome canônico
+        # Gestação: campo booleano OU citada nas condições em texto livre
+        # ("gestante", "gestacao", "gravida"...).
+        pregnant = bool(pregnant) or mentions_pregnancy(patient_conditions)
         if pregnant:
             contraindications.extend(
                 self._get_pregnancy_contraindications(drug_normalized)
             )
 
-        # Verificar alergias
-        for allergy in allergies:
-            allergy_normalized = self._normalize_drug_name(allergy)
-            if (
-                allergy_normalized in drug_normalized
-                or drug_normalized in allergy_normalized
-            ):
-                contraindications.append(
-                    {
-                        "type": "Alergia Conhecida",
-                        "description": f"Paciente possui alergia conhecida a {allergy}",
-                        "severity": "critical",
-                        "source": "Histórico do Paciente",
-                        "recommendation": "CONTRAINDICADO - Não administrar",
-                    }
-                )
+        # Alergias: mesmo fármaco, mesma classe e reatividade cruzada
+        contraindications.extend(
+            allergy_contraindications(
+                drug_name=drug_clean,
+                drug_canonical=drug_normalized,
+                allergies=allergies,
+                normalize=self._normalize_drug_name,
+            )
+        )
+
+        # Alertas por população (pediatria, idoso, renal, hepático, gestação D)
+        contraindications.extend(
+            population_contraindications(
+                drug_name=drug_clean,
+                drug_canonical=drug_normalized,
+                patient_data=patient_data or {},
+            )
+        )
 
         # Contraindicações baseadas em condições comuns
         condition_contraindications = self._get_condition_contraindications(
@@ -1014,7 +1030,7 @@ class DrugInteractionService:
         ).get("contraindicated", [])
 
         for contraindicated in contraindicated_list:
-            if contraindicated.lower() in drug_lower:
+            if alert_matches(contraindicated, {fold(drug_lower)}):
                 # LGPD/PHI: não logar nome do medicamento em plaintext
                 logger.info(
                     "Contraindicação de gravidez detectada (teratogênico categoria X)"
@@ -1034,6 +1050,27 @@ class DrugInteractionService:
                         ),
                     }
                 ]
+
+        high_risk_list = POPULATION_DRUG_ALERTS.get(PopulationRisk.PREGNANCY, {}).get(
+            "high_risk", []
+        )
+        if any(alert_matches(name, {fold(drug_lower)}) for name in high_risk_list):
+            logger.info("Medicamento de alto risco na gestação detectado (categoria D)")
+            return [
+                {
+                    "type": "Alto Risco em Gestação",
+                    "description": (
+                        "Medicamento com risco fetal demonstrado (categoria D FDA): "
+                        "uso na gravidez apenas se o benefício superar o risco"
+                    ),
+                    "severity": "high",
+                    "source": "Regras Clínicas - Alertas Populacionais (FDA)",
+                    "recommendation": (
+                        "Evitar na gestação; discutir alternativa terapêutica "
+                        "com o prescritor"
+                    ),
+                }
+            ]
 
         return []
 
@@ -1201,12 +1238,21 @@ class DrugInteractionService:
             "hypertension": [],
         }
 
+        # Comparação sem acento e por termo inteiro: "insuficiencia cardiaca"
+        # (sem acento) não casava com a chave acentuada, "renal" casava dentro
+        # de "adrenal", e listas com "aspirin"/"nsaid" nunca casavam com o nome
+        # canônico ("acetylsalicylic acid") nem com os AINEs não listados.
+        drug_terms = {fold(drug_normalized)} - {""}
+        seen_pairs = set()
         for condition in conditions:
-            condition_lower = condition.lower().strip()
+            condition_folded = fold(condition)
             for condition_key, contraindicated_drugs in condition_drug_map.items():
-                if condition_key in condition_lower:
+                if contains_term(condition_folded, fold(condition_key)):
                     for contra_drug in contraindicated_drugs:
-                        if contra_drug in drug_normalized:
+                        if (condition, contra_drug) in seen_pairs:
+                            continue
+                        if alert_matches(contra_drug, drug_terms):
+                            seen_pairs.add((condition, contra_drug))
                             contraindications.append(
                                 {
                                     "type": f"Contraindicação por {condition}",

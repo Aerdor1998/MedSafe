@@ -38,7 +38,7 @@ WORKFLOW:
 import logging
 import threading
 from datetime import datetime
-from typing import Any, Dict, Literal
+from typing import Any, Callable, Dict, Literal, Optional
 
 from langgraph.graph import END, StateGraph
 
@@ -65,19 +65,72 @@ def _risk_value(raw: Any) -> str:
     return str(getattr(raw, "value", raw) or "").lower().strip()
 
 
-def apply_safety_failsafe(state: MedSafeState, updates: Dict[str, Any]) -> MedSafeState:
+def apply_reflection_failsafe(
+    state: MedSafeState, updates: Dict[str, Any]
+) -> MedSafeState:
+    """Mescla a saída do ReflectionAgent sem permitir laço nem falha silenciosa.
+
+    Quando o agente falha, ``handle_error`` devolve só ``error``/``status``: o
+    estado herdava ``needs_refinement=True`` do ciclo anterior e o contador não
+    era incrementado, então o grafo voltava ao ClinicalAgent a cada volta (até
+    10 min de LLM por laço, num worker único). Agora a falha encerra o
+    refinamento e exige revisão humana.
+    """
+    merged: Dict[str, Any] = {**state, **updates}
+
+    if updates.get("status") == "error" or updates.get("error"):
+        reasons = list(merged.get("escalation_reasons") or [])
+        reasons.append(
+            "Falha na etapa de autocrítica da análise: revisão humana obrigatória."
+        )
+        merged["needs_refinement"] = False
+        merged["requires_human_review"] = True
+        merged["escalation_reasons"] = reasons
+        logger.error("ReflectionAgent falhou — encerrando refinamento (fail-safe)")
+        return merged  # type: ignore[return-value]
+
+    # Increment refinement_count if refinement is needed
+    # This ensures the count is incremented BEFORE the next clinical pass
+    if updates.get("needs_refinement", False):
+        current_count = state.get("refinement_count", 0)
+        merged["refinement_count"] = current_count + 1
+        logger.info(f"Refinement count incremented to {current_count + 1}")
+
+    return merged  # type: ignore[return-value]
+
+
+def apply_safety_failsafe(
+    state: MedSafeState,
+    updates: Dict[str, Any],
+    regenerate: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+) -> MedSafeState:
     """Mescla a saída do SafetyAgent garantindo que a rota nunca "falhe aberta".
 
-    Dois guardrails determinísticos, independentes do LLM:
+    Guardrails determinísticos, independentes do LLM:
 
     1. Se o SafetyAgent falhou (``handle_error`` devolve só ``error``/``status``)
        o estado seguiria com ``requires_human_review`` herdado do agente clínico
        — possivelmente ``False`` — e iria direto para ``finalize`` como
        "completed" sem nenhuma validação de segurança. Agora força revisão.
-    2. Risco "baixo" que ainda exige revisão humana não pode sair com a
-       recomendação "Pode ser prescrito normalmente".
+    2. A autocrítica que termina com problemas graves em aberto (crítica
+       alta/crítica após o teto de refinamentos) exige revisão humana — antes
+       isso só era registrado em log.
+    3. As recomendações estruturadas são regeneradas para o risco FINAL
+       (``regenerate``): o LLM e o SafetyAgent elevam o risco depois de elas
+       terem sido geradas.
+    4. Risco "baixo" que ainda exige revisão humana não sai com texto de
+       liberação da prescrição.
     """
     merged: Dict[str, Any] = {**state, **updates}
+
+    if _risk_value(merged.get("critique_level")) in {"critical", "high"}:
+        reasons = list(merged.get("escalation_reasons") or [])
+        reasons.append(
+            "Autocrítica da análise terminou com problemas graves em aberto: "
+            "revisão humana obrigatória."
+        )
+        merged["requires_human_review"] = True
+        merged["escalation_reasons"] = reasons
 
     if updates.get("status") == "error" or updates.get("error"):
         reasons = list(merged.get("escalation_reasons") or [])
@@ -89,6 +142,13 @@ def apply_safety_failsafe(state: MedSafeState, updates: Dict[str, Any]) -> MedSa
         merged["safety_classification"] = SafetyClassification.NEEDS_REVIEW
         merged["status"] = "needs_review"
         logger.error("SafetyAgent falhou — forçando revisão humana (fail-safe)")
+
+    if regenerate is not None:
+        try:
+            merged["structured_recommendations"] = regenerate(merged)
+        except Exception:
+            # Mantém as recomendações anteriores; nunca derruba a validação.
+            logger.exception("Falha ao regenerar recomendações estruturadas")
 
     if merged.get("requires_human_review") and _risk_value(
         merged.get("risk_level")
@@ -208,21 +268,14 @@ def create_medsafe_graph() -> StateGraph:
     def reflection_node(state: MedSafeState) -> MedSafeState:
         """Reflection node: Quality assurance and critique"""
         updates = reflection_agent.process(state)
-        merged_state = {**state, **updates}
-
-        # Increment refinement_count if refinement is needed
-        # This ensures the count is incremented BEFORE the next clinical pass
-        if updates.get("needs_refinement", False):
-            current_count = state.get("refinement_count", 0)
-            merged_state["refinement_count"] = current_count + 1
-            logger.info(f"Refinement count incremented to {current_count + 1}")
-
-        return merged_state
+        return apply_reflection_failsafe(state, updates)
 
     def safety_node(state: MedSafeState) -> MedSafeState:
         """Safety node: Validate outputs and check guardrails"""
         updates = safety_agent.process(state)
-        return apply_safety_failsafe(state, updates)
+        return apply_safety_failsafe(
+            state, updates, regenerate=clinical_agent.structured_recommendations_for
+        )
 
     def hitl_node(state: MedSafeState) -> MedSafeState:
         """HITL node: Human physician review"""

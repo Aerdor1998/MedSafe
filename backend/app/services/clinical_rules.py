@@ -531,9 +531,12 @@ RECOMMENDATION_TEMPLATES = {
         ],
     },
     "low": {
-        "header": "INTERACAO DE BAIXO RISCO",
+        # Sem "pode ser prescrito normalmente": o sistema informa o que encontrou
+        # nas bases consultadas; liberar a prescrição é ato do profissional.
+        "header": "BAIXO RISCO NAS BASES CONSULTADAS",
         "actions": [
-            "Pode ser prescrito normalmente",
+            "Nenhuma interacao ou contraindicacao relevante identificada",
+            "Decisao de prescricao permanece com o profissional responsavel",
         ],
         "monitoring": [
             "Acompanhamento de rotina",
@@ -759,7 +762,8 @@ class ClinicalRulesEngine:
                 )
 
         # Regra 3: Pediatria com contraindicação
-        if patient_context.age and patient_context.age < 12:
+        # "is not None": lactente com idade 0 é falsy e ficava fora da regra.
+        if patient_context.age is not None and patient_context.age < 12:
             pediatric_contra = POPULATION_DRUG_ALERTS[PopulationRisk.PEDIATRIC].get(
                 "contraindicated", []
             )

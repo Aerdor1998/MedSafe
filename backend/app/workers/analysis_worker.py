@@ -182,6 +182,19 @@ async def _execute_job(job_id: str) -> None:
                 if report_id:
                     result.setdefault("report_id", report_id)
 
+        # FAIL-SAFE: erro registrado por qualquer agente (ex.: RAG fora, etapa
+        # que lançou exceção) nunca termina como análise concluída e limpa.
+        if isinstance(result, dict) and result.get("error"):
+            reasons = list(result.get("escalation_reasons") or [])
+            note = (
+                "Uma etapa da análise automática falhou: resultado possivelmente "
+                "incompleto. Revisão humana obrigatória."
+            )
+            if note not in reasons:
+                reasons.append(note)
+            result["requires_human_review"] = True
+            result["escalation_reasons"] = reasons
+
         requires_review = (
             bool(result.get("requires_human_review", False))
             if isinstance(result, dict)
