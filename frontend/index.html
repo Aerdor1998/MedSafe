@@ -27,7 +27,6 @@
     <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.8/purify.min.js"></script>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="js/risk-display.js"></script>
     <script>
@@ -638,7 +637,7 @@
                                 <div>
                                     <label for="age" class="field-label">Idade</label>
                                     <div class="relative">
-                                        <input id="age" type="number" min="0" max="120" value="45"
+                                        <input id="age" type="number" min="0" max="120" required inputmode="numeric" placeholder="—" aria-describedby="age-help"
                                                class="input-field font-mono w-full rounded-lg px-3.5 py-2.5 text-sm pr-12">
                                         <span class="absolute right-3.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-500 pointer-events-none">anos</span>
                                     </div>
@@ -646,7 +645,7 @@
                                 <div>
                                     <label for="weight" class="field-label">Peso</label>
                                     <div class="relative">
-                                        <input id="weight" type="number" min="0" max="300" step="0.1" value="78"
+                                        <input id="weight" type="number" min="0" max="300" step="0.1" inputmode="decimal" placeholder="—"
                                                class="input-field font-mono w-full rounded-lg px-3.5 py-2.5 text-sm pr-10">
                                         <span class="absolute right-3.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-500 pointer-events-none">kg</span>
                                     </div>
@@ -657,7 +656,7 @@
                                 <span class="field-label">Sexo biológico</span>
                                 <div class="grid grid-cols-2 gap-2">
                                     <label class="cursor-pointer">
-                                        <input type="radio" name="gender" value="feminino" class="sr-only" checked>
+                                        <input type="radio" name="gender" value="feminino" class="sr-only">
                                         <span class="radio-card"><i class="fas fa-venus" aria-hidden="true"></i>Feminino</span>
                                     </label>
                                     <label class="cursor-pointer">
@@ -665,12 +664,25 @@
                                         <span class="radio-card"><i class="fas fa-mars" aria-hidden="true"></i>Masculino</span>
                                     </label>
                                 </div>
+                                <p id="age-help" class="field-help">A idade é obrigatória: define as regras pediátricas e geriátricas.</p>
+                            </div>
+
+                            <div>
+                                <span class="field-label">Situações especiais</span>
+                                <div class="flex flex-wrap gap-x-5 gap-y-2">
+                                    <label class="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                                        <input id="pregnant" type="checkbox" class="w-4 h-4 accent-teal-600"> Gestante
+                                    </label>
+                                    <label class="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                                        <input id="lactating" type="checkbox" class="w-4 h-4 accent-teal-600"> Lactante
+                                    </label>
+                                </div>
                             </div>
 
                             <div>
                                 <label for="conditions" class="field-label">Condições de saúde <span class="normal-case font-medium tracking-normal text-slate-500">(opcional)</span></label>
                                 <textarea id="conditions" rows="2" class="input-field w-full rounded-lg px-3.5 py-2.5 text-sm resize-none"
-                                          placeholder="ex.: hipertensão, diabetes tipo 2, gestação"></textarea>
+                                          placeholder="ex.: hipertensão, diabetes tipo 2, doença renal crônica"></textarea>
                             </div>
 
                             <div>
@@ -687,7 +699,7 @@
                                 <span id="current-meds-count" class="count-badge">0</span>
                             </div>
                             <div class="flex gap-2">
-                                <input id="current-med-input" class="input-field flex-1 rounded-lg px-3.5 py-2.5 text-sm"
+                                <input id="current-med-input" aria-label="Medicamento em uso" class="input-field flex-1 rounded-lg px-3.5 py-2.5 text-sm"
                                        placeholder="ex.: losartana 50mg — Enter para adicionar"
                                        onkeydown="if(event.key==='Enter'){event.preventDefault();addCurrentMed();}">
                                 <button onclick="addCurrentMed()" class="btn-primary px-4 rounded-lg" aria-label="Adicionar medicamento à lista">
@@ -831,8 +843,11 @@
                                     <i class="fas fa-user-shield" aria-hidden="true"></i>
                                 </div>
                                 <div>
-                                    <p class="font-display font-semibold text-slate-200 text-sm">Revisão humana necessária</p>
+                                    <p id="human-review-title" class="font-display font-semibold text-slate-200 text-sm" role="status">Revisão humana necessária</p>
                                     <ul id="human-review-reasons" class="mt-1 space-y-1 text-[11px] text-slate-400"></ul>
+                                    <button id="human-review-refresh" onclick="refreshReviewStatus()" class="hidden btn-link text-xs mt-2 flex items-center gap-1.5">
+                                        <i class="fas fa-rotate" aria-hidden="true"></i>Verificar se a revisão foi concluída
+                                    </button>
                                 </div>
                             </div>
                         </div>
@@ -1291,14 +1306,17 @@
         // MedSafe Frontend - Refined Edition
         // =============================================================================
 
-        // Detecção de API: localhost → backend dev direto; hf.space → Space;
-        // qualquer outro host (Vercel) → '' = same-origin, proxied pelo rewrite
-        // de /api/* e /healthz em vercel.json (sem CORS).
-        const API_URL = ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') && window.location.protocol === 'http:')
-            ? 'http://localhost:9001'
-            : (window.location.hostname.includes('hf.space')
-                ? 'https://medsafe-mvp.hf.space'
-                : '');
+        // API no MESMO origin por padrão (stack de produção, nginx, Vercel com
+        // rewrite de /api/*). Só aponta para o backend de dev quando a página é
+        // servida em localhost por OUTRO servidor (ex.: live-server em :5500).
+        // Antes havia um host fixo (*.hf.space) e qualquer localhost:9000 apontava
+        // para :9001, quebrando a página servida pela própria API.
+        const API_URL = (() => {
+            const loc = window.location;
+            const isLocalHttp = (loc.hostname === 'localhost' || loc.hostname === '127.0.0.1') && loc.protocol === 'http:';
+            const servedByApi = ['9000', '9001', '80', ''].includes(loc.port);
+            return (isLocalHttp && !servedByApi) ? 'http://localhost:9001' : '';
+        })();
 
         let patientData = {};
         let currentMedications = [];
@@ -1453,23 +1471,38 @@
             'proton pump inhibitor': 'inibidor da bomba de prótons',
         };
 
+        // Só traduz texto que parece estar em INGLÊS e apenas termos inteiros.
+        // A versão anterior fazia substituição por substring em qualquer texto:
+        // "Simvastatin" virava "Simvaestatina" e, em descrições já em português,
+        // " a " virava " um " ("alergia conhecida um dipirona").
+        const ENGLISH_MARKERS = /\b(the|may|when|with|can be|which|could|activities of|is combined)\b/gi;
+        const WORD_CHAR = 'A-Za-zÀ-ÿ0-9';
+
+        function looksEnglish(text) {
+            const hits = text.match(ENGLISH_MARKERS);
+            return !!hits && hits.length >= 2;
+        }
+
         function translateInteraction(text) {
             if (!text) return '';
+            if (!looksEnglish(text)) return text;
             let translated = text;
-            
+
             // Sort by length (longest first) to avoid partial replacements
             const sortedKeys = Object.keys(INTERACTION_TRANSLATIONS).sort((a, b) => b.length - a.length);
-            
+
             for (const eng of sortedKeys) {
-                const pt = INTERACTION_TRANSLATIONS[eng];
-                // Case-insensitive replacement
-                const regex = new RegExp(eng.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+                const term = eng.trim();
+                if (!term) continue;
+                const pt = INTERACTION_TRANSLATIONS[eng].trim();
+                const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const regex = new RegExp(`(?<![${WORD_CHAR}])${escaped}(?![${WORD_CHAR}])`, 'gi');
                 translated = translated.replace(regex, pt);
             }
-            
+
             return translated;
         }
-        
+
         function translateSeverity(sev) {
             const map = {
                 'high': 'Alto',
@@ -1585,7 +1618,10 @@
         }
 
         function nextStep(step) {
-            if (step === 2) collectPatientData();
+            if (step === 2) {
+                collectPatientData();
+                if (!validatePatientData()) return;
+            }
             goToStep(step);
         }
 
@@ -1697,14 +1733,48 @@
             const rawGender = gender ? gender.value : null;
             const sex = rawGender === 'masculino' ? 'M' : (rawGender === 'feminino' ? 'F' : null);
 
+            // Idade/peso ausentes vão como null — nunca 0 (0 anos = recém-nascido).
+            const ageRaw = document.getElementById('age').value.trim();
+            const ageNum = parseInt(ageRaw, 10);
+            const weightNum = parseFloat(document.getElementById('weight').value);
+
             patientData = {
-                age: parseInt(document.getElementById('age').value) || 0,
-                weight: parseFloat(document.getElementById('weight').value) || null,
+                age: (ageRaw !== '' && Number.isFinite(ageNum)) ? ageNum : null,
+                weight: (Number.isFinite(weightNum) && weightNum > 0) ? weightNum : null,
                 sex,
+                pregnant: !!document.getElementById('pregnant')?.checked,
+                lactating: !!document.getElementById('lactating')?.checked,
                 conditions: parseTextList(document.getElementById('conditions').value),
                 current_medications: currentMedications.map(m => m.name),
                 allergies: parseTextList(document.getElementById('allergies').value)
             };
+        }
+
+        function validatePatientData() {
+            const ageEl = document.getElementById('age');
+            if (patientData.age === null || patientData.age < 0 || patientData.age > 120) {
+                alert('Informe a idade do paciente (0 a 120 anos). Ela define as regras pediátricas e geriátricas.');
+                goToStep(1);
+                if (ageEl) ageEl.focus();
+                return false;
+            }
+            return true;
+        }
+
+        function fillExample() {
+            document.getElementById('age').value = '68';
+            document.getElementById('weight').value = '72';
+            const male = document.querySelector('input[name="gender"][value="masculino"]');
+            if (male) male.checked = true;
+            document.getElementById('pregnant').checked = false;
+            document.getElementById('lactating').checked = false;
+            document.getElementById('conditions').value = 'fibrilação atrial, hipertensão';
+            document.getElementById('allergies').value = 'penicilina';
+            currentMedications = [
+                { id: Date.now(), name: 'varfarina 5mg' },
+                { id: Date.now() + 1, name: 'losartana 50mg' }
+            ];
+            renderCurrentMeds();
         }
 
         function parseTextList(text) {
@@ -1749,8 +1819,8 @@
                         </div>
                         <span class="text-sm font-medium text-slate-300">${sanitizeText(med.name)}</span>
                     </div>
-                    <button onclick="removeCurrentMed(${med.id})" class="w-6 h-6 rounded bg-brand-rose/10 text-brand-rose opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
-                        <i class="fas fa-times text-[10px]"></i>
+                    <button onclick="removeCurrentMed(${med.id})" aria-label="Remover ${sanitizeText(med.name)}" class="w-6 h-6 rounded bg-brand-rose/10 text-brand-rose opacity-70 hover:opacity-100 focus:opacity-100 transition flex items-center justify-center">
+                        <i class="fas fa-times text-[10px]" aria-hidden="true"></i>
                     </button>
                 </div>
             `).join('');
@@ -1917,11 +1987,11 @@
                 return;
             }
 
-            if (!patientData || Object.keys(patientData).length === 0) {
-                collectPatientData();
-            }
-
-            patientData.current_medications = currentMedications.map(m => m.name);
+            // SEMPRE relê o formulário: antes só coletava se patientData estivesse
+            // vazio, então uma alergia/idade corrigida depois de "Continuar" (via
+            // menu lateral) não era enviada.
+            collectPatientData();
+            if (!validatePatientData()) return;
 
             goToStep(3);
             document.getElementById('nav-step-3').classList.remove('opacity-50', 'pointer-events-none');
@@ -1934,12 +2004,10 @@
             EcgLoader.start();
             const loadingText = document.getElementById('loading-text');
             const messages = [
-                "Conectando com LLM...",
                 "Analisando interações medicamentosas...",
-                "Consultando base ANVISA...",
-                "Verificando contraindicações...",
-                "Gerando recomendações clínicas...",
-                "Finalizando relatório..."
+                "Verificando contraindicações do paciente...",
+                "Aplicando regras de segurança...",
+                "Gerando relatório..."
             ];
 
             let i = 0;
@@ -1972,6 +2040,14 @@
 
                 analysisResult = await pollAnalysisStatus(sessionId);
                 clearInterval(interval);
+
+                // Job que FALHOU não tem resultado: antes caía em displayResults()
+                // e a tela mostrava "Nenhuma interação significativa" /
+                // "Perfil de segurança favorável" para uma análise que não rodou.
+                if ((analysisResult.status || '').toLowerCase() === 'failed') {
+                    analysisResult = null;
+                    throw new Error('A análise automática falhou e NÃO gerou resultado. Nenhuma conclusão de segurança pode ser tirada — tente novamente ou faça a verificação manual.');
+                }
                 EcgLoader.finish();
 
                 displayResults();
@@ -2011,8 +2087,25 @@
             const hrBanner = document.getElementById('human-review-banner');
             if (hrBanner) {
                 const hrReasons = analysisResult.escalation_reasons || [];
-                const needsReview = analysisResult.requires_human_review || hrReasons.length > 0;
+                const status = (analysisResult.status || '').toLowerCase();
+                const reviewed = !!(analysisResult.final_report && analysisResult.final_report.human_reviewed);
+                const needsReview = status === 'awaiting_review' || status === 'rejected'
+                    || analysisResult.requires_human_review || hrReasons.length > 0;
                 hrBanner.classList.toggle('hidden', !needsReview);
+
+                // O estado do laudo precisa ser inequívoco: preliminar, rejeitado ou revisado.
+                const hrTitle = document.getElementById('human-review-title');
+                const hrRefresh = document.getElementById('human-review-refresh');
+                if (hrTitle) {
+                    hrTitle.textContent = status === 'awaiting_review'
+                        ? 'RESULTADO PRELIMINAR — aguardando revisão de profissional habilitado. Não utilizar como laudo final.'
+                        : status === 'rejected'
+                            ? 'ANÁLISE REJEITADA pelo revisor — não utilizar este resultado.'
+                            : reviewed
+                                ? 'Revisado e aprovado por profissional habilitado'
+                                : 'Revisão humana necessária';
+                }
+                if (hrRefresh) hrRefresh.classList.toggle('hidden', status !== 'awaiting_review');
                 const hrList = document.getElementById('human-review-reasons');
                 if (hrList) {
                     hrList.innerHTML = hrReasons.length
@@ -2098,13 +2191,44 @@
             displayRecommendations(recommendations);
             document.getElementById('recommendation-count').textContent = recommendations.length;
 
+            const statusNow = (analysisResult.status || '').toLowerCase();
+            const defaultSummary = statusNow === 'awaiting_review'
+                ? 'Resultado preliminar: aguardando revisão humana.'
+                : statusNow === 'rejected'
+                    ? 'Análise rejeitada pelo revisor.'
+                    : analysisResult.requires_human_review
+                        ? 'Análise concluída com ressalvas: revisão humana recomendada.'
+                        : 'Análise automática concluída. Apoio à decisão — não substitui a avaliação profissional.';
             const summary =
                 analysisResult.analysis_notes ||
                 analysisResult.analysis?.analysis_notes ||
                 analysisResult.summary ||
                 analysisResult.message ||
-                'Análise concluída com sucesso.';
+                defaultSummary;
             document.getElementById('agent-summary').textContent = cleanText(summary).substring(0, 180);
+        }
+
+        // Texto de seção vazia: só afirma "nada encontrado" para análise concluída
+        // e sem pendência de revisão; caso contrário, deixa claro que é parcial.
+        function emptyStateText(completedText) {
+            const status = ((analysisResult && analysisResult.status) || '').toLowerCase();
+            if (status === 'completed' && !(analysisResult && analysisResult.requires_human_review)) {
+                return completedText;
+            }
+            return 'Nenhum item listado — resultado parcial ou pendente de revisão humana.';
+        }
+
+        async function refreshReviewStatus() {
+            if (!sessionId) return;
+            try {
+                const resp = await Auth.fetch(`${API_URL}/api/v2/status/${encodeURIComponent(sessionId)}`, { method: 'GET' });
+                if (!resp.ok) throw new Error(`Erro ao consultar status: ${resp.status}`);
+                analysisResult = await resp.json();
+                displayResults();
+            } catch (error) {
+                if (error && error.message === 'AUTH_REQUIRED') return;
+                alert(cleanText((error && error.message) || 'Não foi possível atualizar o status.'));
+            }
         }
 
         function updateRiskDisplay(risk, backendScore) {
@@ -2139,7 +2263,7 @@
         function displayContraindications(items) {
             const container = document.getElementById('contraindications-list');
             if (!items || items.length === 0) {
-                container.innerHTML = '<p class="text-slate-500 text-sm">Nenhuma contraindicação identificada para este perfil.</p>';
+                container.innerHTML = `<p class="text-slate-500 text-sm">${emptyStateText('Nenhuma contraindicação identificada nas bases consultadas.')}</p>`;
                 return;
             }
 
@@ -2167,7 +2291,7 @@
         function displayInteractions(items) {
             const container = document.getElementById('interactions-list');
             if (!items || items.length === 0) {
-                container.innerHTML = '<p class="text-slate-500 text-sm">Nenhuma interação medicamentosa significativa.</p>';
+                container.innerHTML = `<p class="text-slate-500 text-sm">${emptyStateText('Nenhuma interação identificada nas bases consultadas.')}</p>`;
                 return;
             }
 
@@ -2208,7 +2332,7 @@
         function displayAdverseReactions(items) {
             const container = document.getElementById('adverse-reactions-list');
             if (!items || items.length === 0) {
-                container.innerHTML = '<p class="text-slate-500 text-sm">Perfil de segurança favorável para este paciente.</p>';
+                container.innerHTML = `<p class="text-slate-500 text-sm">${emptyStateText('Nenhuma reação adversa listada.')}</p>`;
                 return;
             }
 
@@ -2245,13 +2369,14 @@
         // =============================================================================
 
         function sanitizeText(text) {
-            if (!text) return '';
-            if (typeof DOMPurify !== 'undefined') {
-                return DOMPurify.sanitize(text, { ALLOWED_TAGS: [] });
-            }
+            // Escapa em vez de "limpar": o resultado é sempre texto, nunca markup.
+            // O DOMPurify com ALLOWED_TAGS:[] REMOVIA conteúdo após um "<" solto
+            // ("K<Na..." era cortado) — inaceitável para texto clínico — e exigia
+            // um script de CDN a mais.
+            if (text === null || text === undefined || text === '') return '';
             const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            div.textContent = String(text);
+            return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
 
         function resetAnalysis() {
@@ -2260,8 +2385,11 @@
             analysisResult = null;
             sessionId = null;
 
-            document.getElementById('age').value = '45';
-            document.getElementById('weight').value = '78';
+            document.getElementById('age').value = '';
+            document.getElementById('weight').value = '';
+            document.querySelectorAll('input[name="gender"]').forEach(el => { el.checked = false; });
+            document.getElementById('pregnant').checked = false;
+            document.getElementById('lactating').checked = false;
             document.getElementById('conditions').value = '';
             document.getElementById('allergies').value = '';
             document.getElementById('current-med-input').value = '';
@@ -2298,18 +2426,24 @@
                     age: patientData.age,
                     sex: patientData.sex,
                     weight: patientData.weight,
+                    pregnant: patientData.pregnant,
+                    lactating: patientData.lactating,
                     conditions: patientData.conditions,
                     current_medications: patientData.current_medications,
                     allergies: patientData.allergies
                 },
                 medication_analyzed: document.getElementById('medication-search').value,
+                status: analysisResult.status,
+                requires_human_review: !!analysisResult.requires_human_review,
+                human_reviewed: !!(analysisResult.final_report && analysisResult.final_report.human_reviewed),
+                escalation_reasons: analysisResult.escalation_reasons || [],
                 risk_level: analysisResult.risk_level,
                 confidence: analysisResult.confidence_score,
                 contraindications: analysisResult.contraindications,
                 interactions: analysisResult.interactions,
                 adverse_reactions: analysisResult.adverse_reactions,
-                recommendations: analysisResult.recommendations,
-                disclaimer: 'Esta análise é baseada em diretrizes OMS e ANVISA. Sempre consulte um profissional de saúde.'
+                recommendations: analysisResult.structured_recommendations || null,
+                disclaimer: 'Ferramenta de apoio à decisão: triagem automática de interações e contraindicações. Não substitui a avaliação de um profissional de saúde habilitado. Resultados preliminares ou pendentes de revisão não são laudo final.'
             };
 
             const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });

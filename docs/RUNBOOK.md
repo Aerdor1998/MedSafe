@@ -205,13 +205,14 @@ cd frontend
 vercel --prod
 ```
 
-A resolução da URL da API vive **em `frontend/index.html`** (bloco `API_URL`, ~linha
-1168): `localhost` → `http://localhost:9001`; qualquer outro host → string vazia, ou
-seja, mesma origem, dependendo do rewrite do `vercel.json`.
+A resolução da URL da API vive **em `frontend/index.html`** (bloco `API_URL`): mesma
+origem por padrão (stack de produção, nginx, Vercel com o rewrite do `vercel.json`).
+Só aponta para `http://localhost:9001` quando a página é servida em `localhost` por
+outro servidor de desenvolvimento (porta diferente de 9000/9001/80).
 
-> `frontend/js/app.js` e `frontend/js/medsafe-api.js` têm uma implementação paralela da
-> mesma lógica, mas **o `index.html` não carrega nenhum dos dois**. Editar esses
-> arquivos não tem efeito — o runbook anterior mandava editá-los, e não funcionava.
+> Os scripts legados `frontend/js/app.js`, `medsafe-api.js`, `three-visualization.js` e
+> `tailwind-config.js` foram removidos: o `index.html` não os carregava, mas eles eram
+> servidos publicamente, com `innerHTML` sem sanitização e fallback de risco "baixo".
 
 ---
 
